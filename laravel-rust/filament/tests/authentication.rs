@@ -12,7 +12,7 @@ use filament::forms::{Checkbox, FileUpload, Form, Repeater, TextInput};
 use filament::persistence::ModelPersistence;
 use filament::schemas::{Method, Section, Text};
 use filament::{Context, Heroicon, Page, Panel, Subject};
-use laravel::auth::{Auth, ResetPasswordEmail, VerificationEmail};
+use laravel::auth::{Auth, ResetPasswordEmail, TwoFactorCredentials, VerificationEmail};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{self, Password};
 use laravel::http::{Next, Request, Response, middleware};
@@ -288,6 +288,26 @@ async fn the_rendered_login_form_handles_filtered_data_once_without_flashing_cre
         .assert_status(302)
         .assert_redirect_to("/team/login")
         .assert_guest();
+    for _ in 0..3 {
+        app.post("/team/login")
+            .header("X-Filament-Form", "card.entry")
+            .json(json!({"code": "wrong"}))
+            .await
+            .assert_unprocessable();
+    }
+    app.post("/team/login")
+        .header("X-Filament-Form", "card.entry")
+        .json(json!({"code": "harbour"}))
+        .await
+        .assert_too_many_requests();
+    app.post("/team/login")
+        .header("X-Filament-Form", "card.entry")
+        .header("X-Inertia", "true")
+        .from("/team/login")
+        .form([("code", "harbour")])
+        .await
+        .assert_redirect_back_with_errors(&["rateLimit"])
+        .assert_session_missing("_old_input");
     assert_eq!(
         *submissions.lock().expect("submissions"),
         [json!({"code": "HARBOUR"})]
@@ -618,13 +638,24 @@ async fn plain_account_submissions_target_the_default_form_and_siblings_accept_m
         .await
         .assert_invalid(&["email"]);
     app.post("/multiple/login")
-        .json(common::submit_to("other", json!({})))
-        .await
-        .assert_errors(&["code"]);
-    app.post("/multiple/login")
         .json(common::submit_to("form", json!({})))
         .await
         .assert_not_found();
+    for _ in 0..5 {
+        app.post("/multiple/login")
+            .json(common::submit_to("other", json!({})))
+            .await
+            .assert_errors(&["code"]);
+    }
+    app.post("/multiple/login")
+        .json(common::submit_to("other", json!({})))
+        .await
+        .assert_too_many_requests();
+    app.post("/multiple/login")
+        .header("X-Filament-Upload", "metadata")
+        .json(json!({}))
+        .await
+        .assert_too_many_requests();
     app.post("/disabled/login")
         .json(json!({}))
         .await
@@ -1156,36 +1187,131 @@ async fn access_is_checked_before_login_and_on_each_request_including_uploads() 
 }
 
 #[laravel::test]
+async fn login_leaves_enrolled_users_signed_out_until_the_application_challenge()
+-> laravel::Result<()> {
+    let app = configure()
+        .with_providers(|providers| {
+            providers.add(Panel::new("staff").login::<User>().can_access_panel(false));
+            providers.add(
+                Panel::new("work")
+                    .login::<User>()
+                    .can_access_panel(true)
+                    .email_verification(),
+            );
+        })
+        .create();
+    let mail = app.scope(async || mail::fake()).await;
+    let (user, code) = app
+        .scope(async || {
+            let credentials = TwoFactorCredentials::generate()?;
+            let user = create!(User {
+                name: "Asha",
+                email: "asha@example.com",
+                password: "password",
+                two_factor: &credentials,
+            })
+            .await?;
+            Ok::<_, laravel::Error>((user, credentials.recovery_codes()[0].clone()))
+        })
+        .await?;
+    let login = [
+        ("email", "asha@example.com"),
+        ("password", "password"),
+        ("remember", "1"),
+    ];
+    app.post("/staff/login")
+        .from("/staff/login")
+        .form(login)
+        .await
+        .assert_redirect_back_with_errors(&["email"])
+        .assert_guest();
+    let guest = app.get("/work/dashboard?project=harbour").await;
+    guest.assert_redirect_to("/work/login");
+    app.post("/work/email-verification/prompt")
+        .acting_as(&user)
+        .json(json!({"component": "resend", "method": "action"}))
+        .await
+        .assert_ok();
+    let link = url::Url::parse(&mail.queued::<VerificationEmail>()[0].mailable().url)?;
+    let verification = app.get(link.as_str()).with_cookies_from(&guest).await;
+    verification.assert_redirect_to("/work/login");
+    for _ in 0..4 {
+        app.post("/work/login")
+            .json(json!({"email": "asha@example.com", "password": "incorrect"}))
+            .await
+            .assert_unprocessable();
+    }
+    let first = app
+        .post("/work/login")
+        .with_cookies_from(&verification)
+        .form(login)
+        .await;
+    first.assert_redirect_to("/challenge").assert_guest();
+    let pending = app
+        .post("/work/login")
+        .with_cookies_from(&first)
+        .header("X-Inertia", "true")
+        .form(login)
+        .await;
+    pending
+        .assert_redirect_to("/challenge")
+        .assert_guest()
+        .assert_cookie_missing("remember_web");
+    let completed = app
+        .post("/challenge")
+        .with_cookies_from(&pending)
+        .form([("code", code)])
+        .await;
+    completed
+        .assert_redirect_to("/work/login")
+        .assert_authenticated()
+        .assert_cookie_present("remember_web");
+    let resumed = app.get("/work/login").with_cookies_from(&completed).await;
+    resumed.assert_redirect_to(&link[url::Position::BeforePath..]);
+    app.get(link.as_str())
+        .with_cookies_from(&resumed)
+        .await
+        .assert_redirect_to("/work/dashboard?project=harbour");
+    Ok(())
+}
+
+#[laravel::test]
 async fn login_limits_are_shared_by_address_and_ip_network_across_panels() {
     let app = app();
     let network: [u16; 8] = [0x2001, 0xdb8, 0, 0, 0, 0, 0, 1];
-    for _ in 0..6 {
+    let credentials = |email: &str| json!({"email": email, "password": "incorrect"});
+    for _ in 0..5 {
         app.post("/work/login")
             .with_ip(network)
-            .json(json!({"email": "asha@example.com"}))
+            .json(credentials("asha@example.com"))
             .await
             .assert_unprocessable();
     }
     app.post("/staff/login")
         .with_ip([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xffff])
-        .json(json!({"email": "Asha@example.com"}))
+        .json(credentials("Asha@example.com"))
         .await
         .assert_too_many_requests();
     app.post("/staff/login")
         .with_ip([0x2001, 0xdb8, 0, 1, 0, 0, 0, 1])
-        .json(json!({"email": "asha@example.com"}))
+        .json(credentials("asha@example.com"))
         .await
         .assert_unprocessable();
     app.post("/staff/login")
         .with_ip(network)
         .header("X-Inertia", "true")
         .from("/staff/login")
-        .form([("email", "asha@example.com")])
+        .form([
+            ("email", "asha@example.com"),
+            ("password", "incorrect"),
+            ("invitation", "custom"),
+        ])
         .await
-        .assert_redirect_back_with_errors(&["rateLimit"]);
+        .assert_redirect_back_with_errors(&["email"])
+        .assert_session_missing("_old_input");
     app.post("/staff/login")
         .with_ip(network)
-        .json(json!({"email": "ben@example.com"}))
+        .json(credentials("ben@example.com"))
         .await
         .assert_unprocessable();
 }

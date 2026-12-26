@@ -128,10 +128,6 @@ async fn observed_changes_capture_metadata_before_commit_without_retaining_priva
                 })
                 .await;
                 assert_eq!(rolled_back.unwrap_err().status(), 409);
-                article = Article::query()
-                    .lock_for_update()
-                    .find_or_fail(article.id)
-                    .await?;
                 let buyer = user(7);
                 Change::new("import")
                     .requested_by(&buyer)

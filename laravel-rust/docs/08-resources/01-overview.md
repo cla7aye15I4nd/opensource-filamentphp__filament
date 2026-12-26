@@ -76,6 +76,8 @@ fn staff_panel(projects: Resource<Project, User>) -> Panel {
 
 Filament infers the slug `projects` from `Project`. Use `slug("work")` to override it or `without_slug()` to restore it. Each call to `resources()` adds to the panel, and slugs must be unique within it.
 
+Filament uses Laravel's plural forms, so `Feedback` gets the slug `feedback`. Use `slug("feedbacks")` to serve it at `feedbacks` instead.
+
 To display records in the panel, [register a list page](listing-records). To expose records and shared actions over HTTP, [enable the resource API](api).
 
 Signed-in users with access to the panel and resource can [embed the default table](../schemas/embedding) even without a list page or API. To opt out, call `embeddable(false)` on the table.

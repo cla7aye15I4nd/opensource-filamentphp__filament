@@ -86,6 +86,10 @@ type Opening = (Map<String, Value>, Map<String, Value>);
 /// runs the hooks of the changes not yet sent, validates the fields' values and passes them to
 /// [`Form::submit_using`].
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "direct submission, handler throttling, action ownership and conflict protection are independent"
+)]
 pub struct Form {
     pub(crate) key: String,
     pub(crate) schema: Schema,
@@ -100,6 +104,7 @@ pub struct Form {
     success_notification: Feedback,
     failure_notification: Feedback,
     pub(crate) submits_directly: bool,
+    pub(crate) throttles_submission: bool,
     pub(crate) max_items_for_processing: Limit,
     pub(crate) fill_using: Option<FillUsingFn>,
     submit_using: Option<SubmitUsingFn>,
@@ -142,6 +147,7 @@ impl Form {
             success_notification: Feedback::Default,
             failure_notification: Feedback::Default,
             submits_directly: false,
+            throttles_submission: false,
             max_items_for_processing: Limit::from(DEFAULT_FORM_MAX_ITEMS_FOR_PROCESSING),
             fill_using: None,
             submit_using: None,
@@ -717,6 +723,7 @@ impl Form {
         F: Fn(Context, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = laravel::Result<R>> + Send + 'static,
     {
+        self.throttles_submission = false;
         self.submit_using = Some(Arc::new(move |context, values, direct| {
             match serde_json::from_value(Value::Object(values)) {
                 Ok(input) => {

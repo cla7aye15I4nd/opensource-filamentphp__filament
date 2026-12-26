@@ -39,6 +39,12 @@ Application::configure()
 
 A user who signs in to one panel can open any other panel that allows them, and signing out ends the application session.
 
+The built-in login form uses Laravel's limit of five password attempts per minute per email address and IP address or IPv6 `/64` network, shared across panels. A correct password clears this limit.
+
+If your users have enabled Laravel's two-factor authentication, register your application's `#[laravel::auth::page(two_factor_challenge)]` route. Return an Inertia page or an Inertia location response for a full-page visit.
+
+Starting a challenge replaces Laravel's intended URL with the panel's login URL. After completing the challenge, use `Redirect::intended()` to return users to the panel and resume their original request.
+
 Serve the panel over HTTPS or localhost so Inertia can encrypt its browser history. If your application already has routes such as `/login` and `/logout`, give the panel its own path, such as `/account`, to avoid route conflicts.
 
 After sign-in, Filament returns the user to the requested page or redirects them to the panel's path. If you remove all panel pages, register a route at that path that returns an Inertia page or an Inertia location response for a full-page visit.
@@ -398,6 +404,8 @@ Panel::new("projects")
 To keep the built-in operation, customize the form passed to `form_content_component()` or `content()`. If you return a new `Form` instead, call `submit_directly(true)` and give it its own handler or model persistence.
 
 Use `submit_using()` on the provided form to replace the built-in operation. On the registration and profile forms, call `without_persistence()` first. Your handler then takes responsibility for saving the user, hashing passwords and handling email changes or sign-in.
+
+Filament limits replacement login handlers to six submissions per minute per email address and IP network, including successful attempts. For password sign-in, use `Auth::validate()` and `login(&user).with_two_factor()` to apply Laravel's password limit as well and challenge enrolled users.
 
 When replacing profile persistence, also provide `fill_using()` to populate the form with editable values. Never fill password fields or include password hashes, remember tokens or other credentials in the form state.
 

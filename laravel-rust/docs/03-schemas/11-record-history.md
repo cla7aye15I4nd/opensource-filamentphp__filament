@@ -89,7 +89,7 @@ History::record::<Project, User>("projects")
 
 ## Identifying the requester and the actor
 
-For `update()`, load the record with `lock_for_update()` inside the writing transaction. Laravel uses the model's in-memory values as the previous values, so reload it after a rollback and don't pass a model with unsaved edits.
+For `update()`, load the record with `lock_for_update()` inside the writing transaction. Laravel uses the model's in-memory values as the previous values, so don't pass a model with unsaved edits.
 
 Wrap related writes in `Change::run()`. For example, a buyer may request an import that a background process performs:
 

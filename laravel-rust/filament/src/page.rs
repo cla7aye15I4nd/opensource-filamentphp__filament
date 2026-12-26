@@ -34,6 +34,13 @@ pub(crate) struct ResourcePage {
 
 /// A page of a panel, served at the panel's path followed by its slug, such as `/admin/settings`.
 #[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "database",
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "content, layout, login handling and navigation are independent"
+    )
+)]
 pub struct Page {
     slug: String,
     pub(crate) resource: Option<ResourcePage>,
@@ -45,6 +52,7 @@ pub struct Page {
     header_actions: Vec<Component>,
     header_key: Option<&'static str>,
     is_simple: bool,
+    pub(crate) is_login: bool,
     title: Option<String>,
     heading: Option<String>,
     subheading: Option<String>,
@@ -74,6 +82,7 @@ impl Page {
             header_actions: Vec::new(),
             header_key: None,
             is_simple: false,
+            is_login: false,
             title: None,
             heading: None,
             subheading: None,
@@ -551,6 +560,9 @@ impl Page {
             .or_abort(404)?;
         if !tree.usable(index, context, context.state(), true).await? {
             return Err(laravel::abort(404));
+        }
+        if self.is_login && !form.throttles_submission {
+            crate::panel::auth::throttle_custom_login(context.request(), input).await?;
         }
         form.submit_once(context, key, input).await.map(drop)
     }

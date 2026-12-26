@@ -93,12 +93,13 @@ impl<Fields: Into<Schema> + 'static, Body: Into<Component> + 'static> AuthPage<F
     }
 
     fn page(&self, slug: &str, subheading: Schema, body: impl FnOnce(String) -> Body) -> Arc<Page> {
-        let page = if self.simple {
+        let mut page = if self.simple {
             Page::simple(slug)
         } else {
             Page::new(slug)
         }
         .title(self.title.clone());
+        page.is_login = slug == LOGIN;
         let title = page.title_text();
         let header = SimpleHeader::new(title.clone())
             .logo(|context: Context| async move { Ok(context.panel.brand_name()) })
@@ -160,7 +161,11 @@ impl<Fields: Into<Schema> + 'static> AuthPage<Fields> {
     where
         Fut: Future<Output = laravel::Result<()>> + Send + 'static,
     {
-        self.build_form(slug, subheading, fields, |form| form.submit_using(submit))
+        self.build_form(slug, subheading, fields, |form| {
+            let mut form = form.submit_using(submit);
+            form.throttles_submission = slug == LOGIN;
+            form
+        })
     }
 
     pub(in crate::panel) fn build_form(
@@ -397,8 +402,8 @@ fn check_new_password(context: &Context, password: &Password) -> laravel::Result
 }
 
 #[laravel::input]
-pub(super) struct EmailInput {
-    pub(super) email: String,
+struct EmailInput {
+    email: String,
 }
 
 #[laravel::input]

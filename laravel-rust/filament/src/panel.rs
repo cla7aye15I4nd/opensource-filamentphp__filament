@@ -1506,7 +1506,7 @@ async fn dispatch(
 /// Laravel's default validation redirect would flash sensitive fields as old input.
 fn validation_redirect(request: &Request, error: laravel::Error) -> laravel::Result<Redirect> {
     if !request.expects_json()
-        && error.status() == 422
+        && matches!(error.status().as_u16(), 422 | 429)
         && let Some(invalid) = error.downcast_ref::<InvalidInput>()
     {
         return Ok(Redirect::back().with_errors(invalid));
