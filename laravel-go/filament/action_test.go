@@ -102,7 +102,7 @@ func TestActionsRejectConflictingConfigurationBeforeCallingDynamicSchemas(t *tes
 		{actions.NewAction("edit").Schema([]filament.Component{}).Action(handler).Modal(schemas.NewModal().ExtraFooterActions(actions.NewAction("review").ParentForm(false).ValidateParentForm(true).Action(handler))), "requires a surrounding form"},
 		{actions.NewAction("edit").Submit().Modal(schemas.NewModal().SubmitAction(false).ExtraFooterActions(actions.NewAction("submit").Submit())), "reserves the submit key"},
 		{actions.NewAction("save").RequiresConfirmation(true).SubmitForm("editor").CancelParentActions(true), "only an independent action"},
-		{schemas.NewSection("Details").Surface("details", schemas.NewModal()), "needs a key"},
+		{schemas.NewSection("").Surface("details", schemas.NewModal()), "needs a key"},
 		{actions.NewActionGroup("tools").Schema([]filament.Component{actions.NewAction("invite")}), "it sets its actions with Schema; use Actions"},
 		{actions.NewActionGroup("tools").Actions([]filament.Component{actions.NewAction("invite")}).Schema([]filament.Component{actions.NewAction("remove")}), "it sets its actions with Schema; use Actions"},
 		{actions.NewActionGroup("tools").Schema(dynamic), "it sets its actions with Schema; use Actions"},
