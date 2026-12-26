@@ -43,6 +43,8 @@ export type {
     HiddenSchemaComponent,
     IconSize,
     KeyValueEntryProps,
+    KeyValueFieldProps,
+    KeyValueInputFieldProps,
     KeyValueRow,
     LocalItems,
     MethodResponse,

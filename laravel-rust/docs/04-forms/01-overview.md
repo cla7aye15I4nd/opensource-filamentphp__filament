@@ -51,6 +51,7 @@ Filament provides these fields:
 - [Select](select)
 - [File upload](file-upload)
 - [Repeater](repeater)
+- [Key-value](key-value)
 - [Hidden](hidden)
 
 You may also build your own [custom fields](custom-fields).
@@ -232,7 +233,7 @@ TextInput::new("site_name")
     .default("Acme Inc.")
 ```
 
-Text inputs, textareas and selects take a typed value, such as text, and other fields take any value their state holds. A [repeater](repeater#setting-default-items) takes its starting items. To show an existing [file upload](file-upload), fill the form with an authorized application ID.
+Text inputs, textareas and selects take a typed value, such as text, and other fields take any value their state holds. A [repeater](repeater#setting-default-items) takes its starting items and a [key-value field](key-value#setting-default-values) its starting rows. To show an existing [file upload](file-upload), fill the form with an authorized application ID.
 
 ## Disabling a field
 

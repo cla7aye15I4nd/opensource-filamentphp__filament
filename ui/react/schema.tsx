@@ -68,6 +68,7 @@ import { nextRefreshSequence, poll } from './poll'
 import { RadioField } from './radio'
 import { denied, subscribeToSubject } from './realtime'
 import { RepeatableItem } from './repeatable-table'
+import { KeyValueField, KeyValueInputField } from './key-value'
 import { RepeaterField, RepeaterItem } from './repeater'
 import { RuleBuilder } from './rule-builder'
 import { SchemaIcon } from './schema-icon'
@@ -335,6 +336,22 @@ export const builtInRenderers: {
         )) satisfies ComponentRenderer<SchemaComponentProps['repeater-item']>,
         { preserveEmptySlots: true, scopesIds: true },
     ),
+    'key-value': Object.assign(
+        ((props, { schema, key, slots }) => (
+            <SyncedField>
+                <KeyValueField
+                    {...props}
+                    componentKey={key}
+                    schema={schema}
+                    slots={slots}
+                />
+            </SyncedField>
+        )) satisfies ComponentRenderer<SchemaComponentProps['key-value']>,
+        { preserveEmptySlots: true },
+    ),
+    'key-value-input': ((props, { slots }) => (
+        <KeyValueInputField {...props} slots={slots} />
+    )) satisfies ComponentRenderer<SchemaComponentProps['key-value-input']>,
 }
 
 registerBuiltIns(builtInRenderers)
