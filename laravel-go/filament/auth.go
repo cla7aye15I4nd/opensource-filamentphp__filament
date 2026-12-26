@@ -366,41 +366,43 @@ func authThrottle(screen string) web.Middleware {
 		keys := []string{"filament.auth." + screen + "|" + r.IPNetwork()}
 		maximum := 6
 		switch screen {
-		case "profile":
-			if _, upload := r.Header["X-Filament-Upload"]; upload {
+		case "login", "profile":
+			_, component := r.Header["X-Filament-Upload"]
+			if !component {
+				input, err := r.Bind[map[string]any]()
+				if err != nil {
+					return submissionFailure(r, err)
+				}
+				component = isComponentRequest(r, input)
+			}
+			// Login submissions use the resolved handler's limit. Only profile saves count.
+			if (screen == "login" && !component) || (screen == "profile" && component) {
 				return next(r)
 			}
-			input, err := r.Bind[map[string]any]()
-			if err != nil {
-				return submissionFailure(r, err)
+			if screen == "profile" {
+				keys = []string{"filament.auth.profile|user|" + auth.ID(r), "filament.auth.profile|ip|" + r.IPNetwork()}
+				maximum = 5
 			}
-			if isComponentRequest(r, input) {
-				return next(r)
-			}
-			keys = []string{"filament.auth.profile|user|" + auth.ID(r), "filament.auth.profile|ip|" + r.IPNetwork()}
-			maximum = 5
 		case "verify", "block-verification":
 			keys = []string{"filament.auth.email-change|" + auth.ID(r) + "|" + r.IPNetwork()}
-		case "login":
-			input, err := r.Bind[map[string]any]()
-			if err != nil {
-				return submissionFailure(r, err)
-			}
-			email, _ := input["email"].(string)
-			keys[0] += "|" + strings.ToLower(email)
 		}
 		for _, key := range keys {
-			if _, err := rate.Attempt(r, key, rate.PerMinute(maximum)); err != nil {
-				if limit, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok && r.Header.Get("X-Inertia") != "" {
-					return submissionFailure(r, limit.On("rateLimit", "Too many attempts. Please try again in a minute."))
-				}
-
-				return web.Fail(err)
+			if err := throttleAccount(r, key, maximum); err != nil {
+				return submissionFailure(r, err)
 			}
 		}
 
 		return next(r)
 	})
+}
+
+func throttleAccount(r *web.Request, key string, maximum int) error {
+	_, err := rate.Attempt(r, key, rate.PerMinute(maximum))
+	if limit, ok := errors.AsType[*rate.TooManyAttemptsError](err); ok && r.Header.Get("X-Inertia") != "" {
+		return limit.On("rateLimit", "Too many attempts. Please try again in a minute.")
+	}
+
+	return err
 }
 
 func (a *PanelLogin[U]) protect(screen string) web.Middleware {
@@ -445,6 +447,11 @@ func (a *PanelLogin[U]) protect(screen string) web.Middleware {
 }
 
 func (a *PanelLogin[U]) afterLogin(r *web.Request, user *U) *web.Response {
+	if r.URL.Path == a.authURL("login") {
+		if verification, ok := r.Session().Pull[string](a.sessionKey("verification")); ok {
+			return web.Redirect(verification)
+		}
+	}
 	if a.verification {
 		if verified, _ := emailVerified(user); !verified && a.verificationRequired(user) {
 			return web.Redirect(a.authURL(promptPath))
@@ -471,11 +478,6 @@ func (a *PanelLogin[U]) afterSubmit(screen authScreen) web.Handler {
 		if user := auth.User[U](r); user != nil && (screen.name == "login" || screen.name == "register") {
 			if !a.allows(user) {
 				return web.Abort(http.StatusForbidden)
-			}
-			if screen.name == "login" {
-				if verification, ok := r.Session().Pull[string](a.sessionKey("verification")); ok {
-					return web.Redirect(verification)
-				}
 			}
 
 			return a.afterLogin(r, user)

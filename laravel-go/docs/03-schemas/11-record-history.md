@@ -100,7 +100,7 @@ func ProjectHistory(projects *filament.Resource[models.Project]) filament.Timeli
 
 ## Identifying the requester and the actor
 
-For `model.Update()`, load the record with `LockForUpdate()` inside the writing transaction. Laravel uses the model's in-memory values as the previous values, so reload it after a rollback and don't pass a model with unsaved edits. `model.Save()` locks and reads the previous row for you when history is registered.
+For `model.Update()`, load the record with `LockForUpdate()` inside the writing transaction. Laravel uses the model's in-memory values as the previous values, so don't pass a model with unsaved edits. `model.Save()` locks and reads the previous row for you when history is registered.
 
 Wrap related writes in `Run()` and use the callback's context for each write. For example, a buyer may request an import that a background process performs:
 

@@ -71,6 +71,7 @@ type formSettings struct {
 	successNotification     formNotification
 	failureNotification     formNotification
 	submitDirectly          bool
+	throttlesSubmission     bool
 	fillUsing               func(ctx *Context) (any, error)
 	submitUsing             func(ctx *Context) (any, error)
 	maxItemsForProcessing   Prop[int]
@@ -523,6 +524,7 @@ func (f *FormBase[Self]) SubmitUsing[T any](submitUsing func(ctx *Context, value
 // SubmitResultUsing replaces SubmitUsing and returns a result for a surface's
 // ApplyUsing callback or, without a handoff, the surface response.
 func (f *FormBase[Self]) SubmitResultUsing[T, Result any](submitUsing func(ctx *Context, values T) (Result, error)) Self {
+	f.throttlesSubmission = false
 	f.submitUsing = func(ctx *Context) (any, error) {
 		var values T
 		if err := ctx.State.decode(&values); err != nil {

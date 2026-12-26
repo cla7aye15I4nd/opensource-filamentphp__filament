@@ -61,10 +61,6 @@ func TestHistoryKeepsOnlyCommittedTrackedChangesAndNeverStoresRedactedValues(t *
 		if !errors.Is(err, rollback) {
 			t.Fatalf("got %v, want an inner rollback", err)
 		}
-		*article, err = model.Query[persistedArticle]().LockForUpdate().Find(ctx, article.ID)
-		if err != nil {
-			return err
-		}
 		err = history.NewChange("import").RequestedBy(&tenantMember{ID: 42}).RequestedByGuard("buyers").PerformedBy(history.Agent("assistant")).Run(ctx, func(ctx context.Context) error {
 			if err := history.NewChange("sync").PerformedBy(user.WithGuard("staff")).Run(ctx, func(ctx context.Context) error {
 				return model.Update(ctx, article, db.Values{"subtitle": "", "owner": "new secret"})

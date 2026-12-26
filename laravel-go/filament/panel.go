@@ -18,6 +18,7 @@ import (
 	"github.com/filamentphp/filament-laravel-go/internal/subjects"
 	"github.com/filamentphp/filament-laravel-go/internal/wire"
 	laravel "go.laravel.com"
+	"go.laravel.com/auth"
 	"go.laravel.com/config"
 	"go.laravel.com/inertia"
 	"go.laravel.com/routing"
@@ -640,8 +641,11 @@ func (p *Panel) renderPage(r *web.Request, page *Page, view pageView) *web.Respo
 
 func submissionFailure(r *web.Request, err error) *web.Response {
 	// A direct submission may contain secrets under custom field names.
-	if invalid, ok := errors.AsType[*web.InputError](err); ok && web.StatusOf(err) == http.StatusUnprocessableEntity && r.HasSession() && !r.ExpectsJSON() {
-		return web.Back().WithErrors(invalid)
+	if invalid, ok := errors.AsType[*web.InputError](err); ok && r.HasSession() && !r.ExpectsJSON() {
+		switch web.StatusOf(err) {
+		case http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+			return web.Back().WithErrors(invalid)
+		}
 	}
 
 	return web.Fail(err)
@@ -945,6 +949,10 @@ func (p *Panel) callMethod(page *Page, afterSubmit web.Handler) web.Handler {
 					}
 				}
 				if err := page.submitForm(p.withMemo(r, page), key, input); err != nil {
+					if page.isLogin && errors.Is(err, auth.ErrTwoFactorRequired) {
+						// Resume the panel's own redirect after the application's challenge.
+						r.Session().Put("url.intended", p.authURL("login"))
+					}
 					return submissionFailure(r, err)
 				}
 				if afterSubmit != nil {

@@ -54,6 +54,8 @@ func StaffPanel(projects filament.ResourceReader) *filament.Panel {
 
 Filament infers the slug `projects` from `Project`. Before registering the resource, use `Slug("work")` to override it or `WithoutSlug()` to restore it.
 
+Filament uses Laravel's plural forms, so `Feedback` gets the slug `feedback`. Use `Slug("feedbacks")` to serve it at `feedbacks` instead.
+
 Each call to `Resources()` adds to the panel. Slugs must be unique within it and can't change after registration.
 
 To add a navigation item and display the resource's table, [register a list page](listing-records). To expose records and shared actions over HTTP, [enable the resource API](api).

@@ -22,6 +22,7 @@ type Page struct {
 	headerActions *Schema
 	title         string
 	simple        bool
+	isLogin       bool
 	heading       string
 	subheading    string
 	content       *Schema
@@ -264,6 +265,13 @@ func (p *Page) submitForm(ctx context.Context, key string, input map[string]any)
 	}
 	if !usable {
 		return web.Errorf(http.StatusNotFound, "Not found")
+	}
+	if p.isLogin && !form.throttlesSubmission {
+		r := memoOf(ctx).request
+		email, _ := input["email"].(string)
+		if err := throttleAccount(r, "filament.auth.login|"+r.IPNetwork()+"|"+strings.ToLower(email), 6); err != nil {
+			return err
+		}
 	}
 
 	return form.submitOnce(ctx, key, input)
