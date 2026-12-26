@@ -59,6 +59,9 @@ func (b receiptBinding[Input, Result]) accept(ctx context.Context, target any, c
 	if err != nil {
 		return "", err
 	}
+	if mark, _ := ctx.Value(approvedRunKey{}).(*approvedMark); mark != nil && mark.template == b.template {
+		identity.Approval = mark.id
+	}
 	if target != nil {
 		key, err := keys.Model(target)
 		if err != nil {

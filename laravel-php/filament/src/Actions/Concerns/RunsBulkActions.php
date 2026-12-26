@@ -6,12 +6,14 @@ use Closure;
 use Filament\Actions\Action;
 use Filament\Actions\ActionFailed;
 use Filament\Actions\ActionInterrupted;
+use Filament\Actions\ApprovalRequest;
 use Filament\Actions\StaleRecord;
 use Filament\Resources\InvalidSelection;
 use Filament\Resources\RecordSelection;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use LogicException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
@@ -24,7 +26,7 @@ trait RunsBulkActions
      * @param  Closure(array{key: string, status: string}): bool | null  $continueUsing
      * @return list<array{key: string, status: string}>
      */
-    public function runBulk(RecordSelection $selection, mixed $data = [], ?Closure $continueUsing = null, ?array $filters = null): array
+    public function runBulk(RecordSelection $selection, mixed $data = [], ?Closure $continueUsing = null, ?array $filters = null, ?ApprovalRequest $approval = null): array
     {
         $this->ensureRegistered?->__invoke(null);
         $resource = $this->resource ?? throw new LogicException('Bulk actions require a registered resource action.');
@@ -38,12 +40,39 @@ trait RunsBulkActions
         $registered->isBulk = true;
         $targets = $selection->targets($resource);
 
-        if ($selection->query($resource, $filters)->getConnection()->transactionLevel() > 0) {
+        $connection = $selection->query($resource, $filters)->getConnection();
+
+        if ($connection->transactionLevel() > 0) {
             throw new LogicException('Run bulk actions outside a transaction so each record can commit independently.');
+        }
+
+        $rules = $this->getApproval();
+        $rounds = null;
+        $snapshot = null;
+
+        if ($rules === null) {
+            abort_if($approval !== null, 409);
+        } elseif ($approval === null) {
+            abort_unless($rules->hasDirectRunAuthorization(), 409, 'Request approval before running this action.');
+        } else {
+            if (! is_array($data)) {
+                abort(422);
+            }
+
+            if ($connection !== DB::connection() || DB::transactionLevel() !== 0) {
+                throw new LogicException('Start approved actions outside a transaction on the approval database.');
+            }
+
+            $rounds = $rules->rounds();
+            $snapshot = $rules->snapshot($selection, $data, null);
+            $rounds->check($approval->id, $snapshot);
+            // An external effect can survive a rollback. Reserve the round before the first record runs.
+            $rounds->reserve($approval->id);
         }
 
         $results = [];
         $continue = true;
+        $attempted = false;
 
         foreach ($targets as $key => $identifier) {
             if (! $continue) {
@@ -54,7 +83,7 @@ trait RunsBulkActions
 
             try {
                 $registered->ensureRegistered?->__invoke(null);
-                $registered->withCurrentRecord($key, null, $registered->requiresReadIdentifier ? $identifier : null, static function (Action $action, Model $record) use ($resource, $key, $data): void {
+                $registered->withCurrentRecord($key, null, $registered->requiresReadIdentifier ? $identifier : null, static function (Action $action, Model $record) use ($resource, $key, $data, $rules, $rounds, $snapshot, $approval, &$attempted): void {
                     $currentKey = $record->getKey();
 
                     if ((! is_int($currentKey) && ! is_string($currentKey)) || (string) $currentKey !== (string) $key) {
@@ -62,7 +91,24 @@ trait RunsBulkActions
                     }
 
                     $resource->authorizeView($record);
-                    $action->invokeHandler($key, $data, null);
+
+                    if ($rules !== null && $rounds !== null && $snapshot !== null && $approval !== null) {
+                        $rules->authorizeRequest($record, (string) $key, $snapshot['input']);
+                        $rounds->check($approval->id, $snapshot, lock: true, record: $record);
+                    } elseif ($rules !== null) {
+                        abort_unless($rules->canRunDirectly($record, $key), 403);
+                    }
+
+                    // A refusal before the handler starts leaves the approval unused.
+                    if ($rules !== null) {
+                        $action->authorizeRun($record);
+                    }
+
+                    $attempted = true;
+                    $action->isApprovedRun = $rules !== null;
+                    $approval === null
+                        ? $action->invokeHandler($key, $data, null)
+                        : $action->attributeApprovedRun($approval->id, static fn (): mixed => $action->invokeHandler($key, $data, null));
                 }, $selection);
                 $status = 'completed';
             } catch (AuthorizationException | InvalidSelection | ModelNotFoundException | StaleRecord | ValidationException) {
@@ -82,6 +128,17 @@ trait RunsBulkActions
 
             $results[] = $result = ['key' => (string) $key, 'status' => $status];
             $continue = $continueUsing === null ? in_array($status, ['completed', 'rejected'], true) : $continueUsing($result);
+        }
+
+        if ($rounds !== null && $approval !== null) {
+            $statuses = array_column($results, 'status');
+            $rounds->finish($approval->id, match (true) {
+                ! $attempted => null,
+                in_array('unknown', $statuses, true) => 'unknown',
+                array_diff($statuses, ['completed']) === [] => 'success',
+                in_array('completed', $statuses, true) => 'partialSuccess',
+                default => 'failure',
+            });
         }
 
         return $results;

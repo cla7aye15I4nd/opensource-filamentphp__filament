@@ -9,6 +9,9 @@ use serde::Serialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 
+use super::approval::{
+    ApprovalRequest, ensure_approved, finish_bulk, request_approval_first, run_approved_target,
+};
 use super::handle::UiHandler;
 use super::receipts::Pending;
 use super::{ActionHandle, StaleRecord};
@@ -75,8 +78,11 @@ pub struct BulkResult {
 
 type Continue<'a> = Box<dyn FnMut(&BulkResult) -> bool + Send + 'a>;
 type Filters = Vec<(AttributeName<String>, Value)>;
-type Execute<'a> =
-    Box<dyn FnOnce(Continue<'a>, Option<Filters>) -> BoxFuture<'a, Vec<BulkResult>> + Send + 'a>;
+type Execute<'a> = Box<
+    dyn FnOnce(Continue<'a>, Option<Filters>, Option<String>) -> BoxFuture<'a, Vec<BulkResult>>
+        + Send
+        + 'a,
+>;
 
 /// A pending bulk operation on a server-side selection.
 #[must_use = "the action only runs when awaited"]
@@ -84,6 +90,7 @@ pub struct RunBulk<'a> {
     execute: Execute<'a>,
     proceed: Continue<'a>,
     filters: Option<Filters>,
+    approval: Option<String>,
 }
 
 impl<'a> RunBulk<'a> {
@@ -110,6 +117,12 @@ impl<'a> RunBulk<'a> {
         self.filters = Some(Vec::new());
         self
     }
+
+    /// Runs with an approved request for exactly this selection and input.
+    pub fn approval<A, M>(mut self, approval: &ApprovalRequest<'_, A, M>) -> Self {
+        self.approval = Some(approval.id.clone());
+        self
+    }
 }
 
 impl fmt::Debug for RunBulk<'_> {
@@ -123,7 +136,7 @@ impl<'a> IntoFuture for RunBulk<'a> {
     type IntoFuture = BoxFuture<'a, Vec<BulkResult>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        (self.execute)(self.proceed, self.filters)
+        (self.execute)(self.proceed, self.filters, self.approval)
     }
 }
 
@@ -142,7 +155,7 @@ where
     }
 }
 
-impl<F, A: Authenticatable, M: Model + Serialize, I: Clone + Send + Sync, R: 'static>
+impl<F, A: Authenticatable, M: Model + Serialize, I: Clone + Send + Sync + 'static, R: 'static>
     ActionHandle<F, ((A, M), (I,), R)>
 where
     F: for<'u> UiHandler<'u, A, (M,), (I,), I, R> + Send + Sync,
@@ -162,7 +175,7 @@ where
 impl<F, A: Authenticatable, M: Model + Serialize, Args, R: 'static>
     ActionHandle<F, ((A, M), Args, R)>
 {
-    fn bulk<'a, I: Clone + Send + Sync + 'a>(
+    fn bulk<'a, I: Clone + Send + Sync + 'static>(
         &'a self,
         resource: &'a Resource<M, A>,
         access: &'a A,
@@ -174,16 +187,35 @@ impl<F, A: Authenticatable, M: Model + Serialize, Args, R: 'static>
     {
         RunBulk {
             filters: None,
+            approval: None,
             proceed: Box::new(|result| {
                 matches!(result.status, BulkStatus::Completed | BulkStatus::Rejected)
             }),
-            execute: Box::new(move |mut proceed, filters| {
+            execute: Box::new(move |mut proceed, filters, approval| {
                 Box::pin(async move {
                     self.require(resource)?;
                     selection.verify(resource, access, filters.as_ref()).await?;
+                    let rules = self.action.approval::<A, M>()?;
+                    let approved = match (&rules, approval) {
+                        (None, None) => None,
+                        (None, Some(_)) => return Err(laravel::abort(409)),
+                        (Some(rules), _) if rules.reviewer_applies() => {
+                            return Err(laravel::abort(409));
+                        }
+                        (Some(rules), None) if rules.has_direct_rule() => None,
+                        (Some(_), None) => return Err(request_approval_first()),
+                        (Some(rules), Some(id)) => {
+                            let review = rules.review(resource);
+                            let input = rules.input(&input)?;
+                            let (requester, snapshot) =
+                                selection.approved(&review, access, &id, input).await?;
+                            Some((review, requester, snapshot, id))
+                        }
+                    };
                     let required = self.action.requires_read_identifier;
                     let mut results = Vec::with_capacity(selection.targets.len());
                     let mut running = true;
+                    let mut attempted = false;
                     for (name, (key, identifier)) in &selection.targets {
                         let mut result = BulkResult {
                             key: name.clone(),
@@ -195,19 +227,55 @@ impl<F, A: Authenticatable, M: Model + Serialize, Args, R: 'static>
                             } else {
                                 None
                             };
+                            let mut invoke = async |model| {
+                                ensure_approved(&self.action)?;
+                                attempted = true;
+                                Pending::bulk(async {
+                                    self.handler.invoke(access, (model,), input.clone()).await
+                                })
+                                .await?;
+                                Ok(())
+                            };
                             let outcome = selection
                                 .run(resource, access, key, required, identifier, async |model| {
-                                    Pending::bulk(async {
-                                        self.handler.invoke(access, (model,), input.clone()).await
-                                    })
-                                    .await?;
-                                    Ok(())
+                                    let Some((review, requester, snapshot, id)) = &approved else {
+                                        if let Some(rules) = &rules {
+                                            rules
+                                                .direct_record(
+                                                    &self.action,
+                                                    resource,
+                                                    access,
+                                                    &model,
+                                                    &rules.input(&input)?,
+                                                )
+                                                .await?;
+                                            return super::approval::approved(
+                                                &self.action,
+                                                invoke(model),
+                                            )
+                                            .await;
+                                        }
+                                        return invoke(model).await;
+                                    };
+                                    let round = (requester.as_str(), snapshot, id.as_str());
+                                    run_approved_target(
+                                        &self.action,
+                                        review,
+                                        access,
+                                        model,
+                                        round,
+                                        invoke,
+                                    )
+                                    .await
                                 })
                                 .await;
                             result.status = BulkStatus::from_result(outcome);
                             running = proceed(&result);
                         }
                         results.push(result);
+                    }
+                    if let Some((review, _, _, id)) = &approved {
+                        finish_bulk(review, id, attempted, &results).await?;
                     }
                     Ok(results)
                 })

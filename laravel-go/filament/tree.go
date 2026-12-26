@@ -674,7 +674,7 @@ func (t *tree) walk(schema *Schema, keys, statePath []string, parent int, inheri
 			}
 			if form.protectAgainstConflicts && form.persistence == nil {
 				subject := form.subject.value
-				if subject == nil || subject.resolve == nil || subject.fixed || form.subjectKey == nil || form.fillUsing == nil || form.submitUsing == nil {
+				if subject == nil || subject.resolve == nil || subject.fixed || form.subjectKey == nil || form.fillUsing == nil || (form.submitUsing == nil && !form.submittedByAction) {
 					return errors.New("filament: ProtectAgainstConflicts requires model persistence or a subject with ResolveUsing, SubjectKey, FillUsing and SubmitUsing")
 				}
 				if key, fixed := form.subjectKey.Value(); fixed && strings.TrimSpace(key) == "" {

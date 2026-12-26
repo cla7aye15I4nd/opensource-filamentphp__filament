@@ -6,6 +6,7 @@ use laravel::auth::{Access, Authenticatable};
 use laravel::model::Model;
 
 use super::Action;
+use super::approval::ApprovalBinding;
 use super::handle::RecordBinding;
 use crate::context::ActionStop;
 use crate::forms::BoxFuture;
@@ -54,9 +55,18 @@ impl Prebuilt {
         };
         let mut action = definition.bind(method, |_| true);
         let locked = definition.requires_record_lock;
+        // The lock binding runs the approved write, so only a locked action can require approval.
+        if let Some(required) = definition.approval::<A, M>()? {
+            if !locked {
+                return Err(laravel::Error::msg(
+                    "approvals require a resource action with a record lock",
+                ));
+            }
+            let binding = ApprovalBinding::new(Arc::clone(definition), resolve.clone(), required);
+            action = action.with_approvals(binding);
+        }
         let mut subject = None;
         if locked {
-            action.record = Some(RecordBinding::new(Arc::clone(definition), resolve.clone()));
             let source = resolve.clone();
             subject = Some(Subject::of::<M>().optional_resolve_using(move |context| {
                 let owner = source(&context);
@@ -75,8 +85,9 @@ impl Prebuilt {
                 }
             }));
         }
+        let source = resolve.clone();
         let authorized = Prop::from(move |context: Context| {
-            let owner = resolve(&context);
+            let owner = source(&context);
             async move {
                 let owner = owner?;
                 let Some(user) = context.request().user::<A>().await? else {
@@ -104,6 +115,12 @@ impl Prebuilt {
                 policy(&owner, &user, record.as_deref()).await
             }
         });
+        if locked {
+            // An approved run checks the policy before it counts as started.
+            let binding =
+                RecordBinding::new(Arc::clone(definition), resolve, Some(authorized.clone()));
+            action.record = Some(binding);
+        }
         let defaults = Self {
             authorized,
             subject,

@@ -7,7 +7,12 @@ import { useClipboard } from './clipboard'
 import { useComponentMethod } from './component-methods'
 import { focusFragment } from './follow-fragment'
 import { InputWrapper } from './input-wrapper'
-import { isMethodResponse, MethodError, unconfirmed } from './method-error'
+import {
+    isMethodResponse,
+    MethodError,
+    needsRefresh,
+    unconfirmed,
+} from './method-error'
 import { closeNotification, sendNotification } from './notification-queue'
 import { Select } from './select'
 import type { TimelineEntryProps, TimelineSourceProps } from './timeline-source'
@@ -31,14 +36,6 @@ function discussionLabel(key: string) {
         .replace(/([a-z])([A-Z])/g, '$1 $2')
         .replace(/[-_]+/g, ' ')
         .replace(/\b[a-z]/g, (letter) => letter.toUpperCase())
-}
-
-function needsRefresh(error: unknown) {
-    return (
-        error instanceof MethodError &&
-        (error.redirected ||
-            [401, 403, 404, 409, 410, 419].includes(error.status))
-    )
 }
 
 function useDiscussionWrite({

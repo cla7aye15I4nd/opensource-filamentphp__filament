@@ -76,6 +76,7 @@ export type {
     ToggleFieldProps,
     TextProps,
     TimelineEntry,
+    ApprovalTimelineEntryData,
     TimelineProps,
     TimelineSourcePage,
     ImageProps,

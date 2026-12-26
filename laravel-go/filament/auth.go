@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 
 	"go.laravel.com/auth"
 	"go.laravel.com/inertia"
 	"go.laravel.com/mail"
 	"go.laravel.com/middleware"
+	"go.laravel.com/model"
 	"go.laravel.com/rate"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
@@ -19,6 +21,8 @@ import (
 type panelAuthentication interface {
 	checkAuth() []error
 	currentUser(context.Context) any
+	// userName returns the display name of a stored user, or nil when they no longer exist.
+	userName(ctx context.Context, userType, id string) *string
 	protect(string) web.Middleware
 	registerProfileRoutes(*routing.Router, authScreen, int64)
 	authScreens(string) ([]authScreen, func(*routing.Router, map[*Page]int64))
@@ -182,6 +186,27 @@ func (p *Panel) EmailVerificationPage(configure func(*EmailVerificationPage)) *P
 
 func (a *PanelLogin[U]) currentUser(ctx context.Context) any {
 	return auth.User[U](ctx)
+}
+
+func (a *PanelLogin[U]) userName(ctx context.Context, userType, id string) *string {
+	if userType != receiptModelTable(new(U)) {
+		return nil
+	}
+	// tenantquery:allow model.Find: The tenant-scoped approval identifies a participant by their global login account.
+	user, err := model.Find[U](ctx, id)
+	if err != nil {
+		return nil
+	}
+	if named, ok := any(&user).(HasName); ok {
+		return new(named.GetFilamentName())
+	}
+	if value := reflect.Indirect(reflect.ValueOf(user)); value.Kind() == reflect.Struct {
+		if name := value.FieldByName("Name"); name.Kind() == reflect.String {
+			return new(name.String())
+		}
+	}
+
+	return nil
 }
 
 func (a *PanelLogin[U]) checkAuth() []error {

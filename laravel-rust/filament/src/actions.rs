@@ -5,6 +5,10 @@ mod action_group;
 #[cfg(feature = "database")]
 mod api;
 #[cfg(feature = "database")]
+mod approval;
+#[cfg(feature = "database")]
+mod approvals;
+#[cfg(feature = "database")]
 mod bulk;
 mod create_action;
 #[cfg(feature = "database")]
@@ -14,6 +18,8 @@ mod handle;
 mod receipts;
 #[cfg(feature = "database")]
 mod resource_action;
+#[cfg(feature = "database")]
+mod reviewer;
 
 pub use action::{Action, FormFill, ParentActions, ParentForm};
 #[cfg(feature = "database")]
@@ -24,6 +30,13 @@ pub use api::{ActionApi, StaleRecord};
 #[cfg(feature = "database")]
 pub(crate) use api::{ActionResponse, Description, Exposed};
 #[cfg(feature = "database")]
+pub use approval::{
+    Approval, ApprovalContext, ApprovalDecision, ApprovalRequest, ApprovalRounds, ApprovalStatus,
+    DecideApproval, RequestApproval,
+};
+#[cfg(feature = "database")]
+pub use approvals::Approvals;
+#[cfg(feature = "database")]
 pub use bulk::{ActionFailed, BulkResult, BulkStatus, RunBulk};
 pub(crate) use create_action::ActionForm;
 #[cfg(feature = "database")]
@@ -33,8 +46,6 @@ pub use delete_action::DeleteAction;
 pub(crate) use handle::Actions;
 #[cfg(feature = "database")]
 pub(crate) use handle::Placement;
-#[cfg(feature = "database")]
-pub(crate) use handle::UiHandler;
 pub use handle::{ActionHandle, Handler, RegisteredAction};
 #[cfg(feature = "database")]
 pub(crate) use receipts::Pending;

@@ -34,7 +34,7 @@ class DeleteAction extends ResourceAction
 
     protected function configuredModal(): Modal
     {
-        $modal = isset($this->surfaces['modal']) ? parent::configuredModal() : Modal::make()->icon(Heroicon::OutlinedTrash)->submitActionLabel('Delete');
+        $modal = isset($this->surfaces['modal']) ? parent::configuredModal() : Modal::make()->icon(Heroicon::OutlinedTrash)->withDefaultSubmitActionLabel('Delete');
 
         return $modal->withDefaultHeading('Delete ' . ($this->resource?->getModelLabel() ?? 'record'));
     }
@@ -76,15 +76,24 @@ class DeleteAction extends ResourceAction
             $props['icon'] = Heroicon::Trash->value;
         }
 
-        $record = $context->getSubject();
-        $key = $record instanceof Model ? $record->getRouteKey() : null;
-
-        if (! array_key_exists('successRedirectUrl', $props) && (is_string($key) || is_int($key)) && (string) $key === $this->pageRecordKey($context)) {
-            $resource = $this->resource();
-            $panel = Panel::fromRequest($context->request);
-            $props['successRedirectUrl'] = $resource->hasPage('index') ? $resource->getUrl() : $panel->getHomeUrl();
+        if (! array_key_exists('successRedirectUrl', $props) && ($url = $this->getDefaultSuccessRedirectUrl($context)) !== null) {
+            $props['successRedirectUrl'] = $url;
         }
 
         return $props;
+    }
+
+    protected function getDefaultSuccessRedirectUrl(Context $context): ?string
+    {
+        $record = $context->getSubject();
+        $key = $record instanceof Model ? $record->getRouteKey() : null;
+
+        if ((! is_string($key) && ! is_int($key)) || (string) $key !== $this->pageRecordKey($context)) {
+            return null;
+        }
+
+        $resource = $this->resource();
+
+        return $resource->hasPage('index') ? $resource->getUrl() : Panel::fromRequest($context->request)->getHomeUrl();
     }
 }

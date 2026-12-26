@@ -918,6 +918,57 @@ func TestTenantActionsRecheckMembershipMiddlewareAndRecordAccess(t *testing.T) {
 	assertJSONEqual(t, opened, []int64{11})
 }
 
+func TestTenantApprovalRequestsStayInTheTenantThatMadeThemEvenForASharedRecord(t *testing.T) {
+	catalogue := filament.NewResource[tenantProject]().Slug("catalogue").ScopeToTenant(false)
+	catalogue.Actions(actions.NewAction("mark").
+		Schema([]filament.Component{forms.NewTextInput("note")}).
+		RequiresApproval(actions.NewApproval().
+			AuthorizeRequestUsing(func(context.Context, *tenantProject, actions.ApprovalTarget) error { return nil }).
+			AuthorizeDecisionUsing(func(context.Context, *tenantProject, actions.ApprovalTarget) error { return nil })).
+		Handler(func(_ context.Context, project *tenantProject, _ map[string]any) (*tenantProject, error) {
+			return project, nil
+		}))
+	project := func() *filament.Subject {
+		return filament.NewSubject[tenantProject]().ResolveUsing(func(ctx *filament.Context) (*tenantProject, error) {
+			record, err := model.Find[tenantProject](ctx, 12)
+			return &record, err
+		})
+	}
+	mark, err := actions.Lookup(catalogue, "mark")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark.Subject(project())
+	timeline := schemas.NewTimeline().Subject(project()).Sources([]filament.TimelineSource{actions.ApprovalsForRecord(catalogue)})
+	panel := filament.NewPanel("app").CanAccessPanel[tenantMember](true).Tenant[organization]().TenantSlugAttribute("slug").Resources(catalogue).
+		Pages(filament.NewPage("review").Content([]filament.Component{mark, timeline}))
+	client := newClient(t, panel).ActingAs(&tenantMember{ID: 7, Memberships: []int64{1, 2}})
+	cases := seedTenants(t, client)
+	if err := db.Table("tenant_projects").Insert(client.Context(), cases.Projects...); err != nil {
+		t.Fatal(err)
+	}
+	methods := func(tenant string) string {
+		return client.Get("/app/" + tenant + "/review").AssertOK().Prop[string]("page.methodsUrl")
+	}
+
+	client.PostJSON(methods("north"), call("mark", "applySurface", map[string]any{
+		"surface": "modal", "key": "modal", "mount": map[string]any{},
+		"request": call("form", "submit", map[string]any{}, map[string]any{"note": "Recount"}),
+	}, nil)).AssertOK().AssertJSONPath("result.outcome", "cancel")
+	ids, err := db.Table("filament_approval_rounds").Pluck[string](client.Context(), "id")
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("got the rounds %v (%v), want one", ids, err)
+	}
+	getTimeline := call("timeline", "getTimeline", nil, nil)
+	client.PostJSON(methods("north"), getTimeline).AssertOK().AssertJSONCount("result.sources.0.entries", 1)
+	client.PostJSON(methods("south"), getTimeline).AssertOK().AssertJSONCount("result.sources.0.entries", 0)
+	client.PostJSON(methods("south"), call("timeline", "approvals:decide", map[string]any{"id": ids[0], "decision": "approve"}, nil)).
+		AssertNotFound()
+	if decisions, err := db.Table("filament_approval_rounds").WhereNotNull("decision").Count(client.Context()); err != nil || decisions != 0 {
+		t.Fatalf("got %d decisions (%v), want the request still pending", decisions, err)
+	}
+}
+
 func tenantRecordCount(resource filament.ResourceReader) filament.Component {
 	return schemas.NewText(func(ctx *filament.Context) (string, error) {
 		page, err := resource.Paginate(ctx)

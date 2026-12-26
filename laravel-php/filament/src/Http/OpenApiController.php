@@ -434,11 +434,12 @@ class OpenApiController
     {
         $properties = ['input' => $action->getApi()?->getInputSchema($action) ?? ['type' => 'object']];
         $required = ['input'];
+        $approval = $action->getApproval();
 
         if ($hasReadIdentifier) {
             $properties['readIdentifier'] = ['type' => 'string'];
 
-            if ($action->isReadIdentifierRequired()) {
+            if ($action->isReadIdentifierRequired() && $approval === null) {
                 $required[] = 'readIdentifier';
             }
         }
@@ -448,9 +449,21 @@ class OpenApiController
             $required[] = 'requestId';
         }
 
+        if ($approval !== null) {
+            $properties['approvalId'] = ['type' => 'string', 'format' => 'uuid'];
+            if (! $approval->hasDirectRunAuthorization()) {
+                $required[] = 'approvalId';
+            }
+        }
+
+        $meta = ['type' => 'object', 'required' => $required, 'additionalProperties' => false, 'properties' => $properties];
+        if ($action->isReadIdentifierRequired() && $approval?->hasDirectRunAuthorization()) {
+            $meta['anyOf'] = [['required' => ['approvalId']], ['required' => ['readIdentifier']]];
+        }
+
         return [
             'type' => 'object', 'required' => ['meta'], 'additionalProperties' => false,
-            'properties' => ['meta' => ['type' => 'object', 'required' => $required, 'additionalProperties' => false, 'properties' => $properties]],
+            'properties' => ['meta' => $meta],
         ];
     }
 

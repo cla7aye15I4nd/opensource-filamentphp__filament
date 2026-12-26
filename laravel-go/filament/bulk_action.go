@@ -30,6 +30,7 @@ type BulkActionOption interface {
 type bulkOptions struct {
 	list          ListOptions
 	continueUsing ContinueUsing
+	approval      *ApprovalRequest
 }
 
 // ContinueUsing decides whether to attempt the next record after each result.
@@ -38,6 +39,8 @@ type ContinueUsing func(BulkActionResult) bool
 func (c ContinueUsing) applyBulk(options *bulkOptions) { options.continueUsing = c }
 
 func (o ListOptions) applyBulk(options *bulkOptions) { options.list = o }
+
+func (r *ApprovalRequest) applyBulk(options *bulkOptions) { options.approval = r }
 
 // RunBulk invokes the registered handler once per selected record in key order.
 func (h *recordHandler[T, Input, Result]) RunBulk(ctx context.Context, resource *Resource[T], selection *RecordSelection[T], input Input, options ...BulkActionOption) ([]BulkActionResult, error) {
@@ -60,6 +63,10 @@ func (h *recordHandler[T, Input, Result]) RunBulk(ctx context.Context, resource 
 	if _, err := selection.validate(ctx, resource, settings.list); err != nil {
 		return nil, err
 	}
+	approved, err := h.bulkApproval(ctx, resource, selection, input, settings.approval)
+	if err != nil {
+		return nil, err
+	}
 
 	results := make([]BulkActionResult, 0, len(selection.targets))
 	proceed := true
@@ -75,13 +82,18 @@ func (h *recordHandler[T, Input, Result]) RunBulk(ctx context.Context, resource 
 				if err != nil {
 					return zero, err
 				}
+				if approved != nil {
+					if ctx, err = approved.authorizeKey(ctx, &record, key, input); err != nil {
+						return zero, err
+					}
+				}
 
 				var synchronous receiptBinding[Input, Result]
 
 				return synchronous.invoke(ctx, nil, "", func(ctx context.Context) (Result, error) {
 					ctx = context.WithValue(ctx, receiptIDKey{}, "")
 
-					return h.call(context.WithValue(ctx, acceptanceKey{}, &actionAcceptance{bulk: true}), &record, input)
+					return h.invoke(context.WithValue(ctx, acceptanceKey{}, &actionAcceptance{bulk: true}), &record, input)
 				})
 			})
 			result.Status = bulkStatus(err)
@@ -95,8 +107,57 @@ func (h *recordHandler[T, Input, Result]) RunBulk(ctx context.Context, resource 
 		}
 		results = append(results, result)
 	}
+	if approved != nil {
+		if err := approved.settle(ctx, bulkApprovalOutcome(results)); err != nil {
+			return results, err
+		}
+	}
 
 	return results, nil
+}
+
+func (h *recordHandler[T, Input, Result]) bulkApproval(ctx context.Context, resource *Resource[T], selection *RecordSelection[T], input Input, request *ApprovalRequest) (*approvedRun, error) {
+	approval := bindApproval(h.template, resource)
+	switch {
+	case approval == nil && request != nil:
+		return nil, errApprovalNotRequired()
+	case approval == nil:
+		return nil, nil
+	case approval.definition.appliedByReviewer:
+		return nil, errApprovalUnavailable()
+	case request == nil:
+		return approval.directRun(nil, nil)
+	}
+	snapshot, err := bulkApprovalSnapshot(ctx, resource, selection, input)
+	if err != nil {
+		return nil, err
+	}
+	approved, err := approval.prepare(ctx, request.ID, snapshot)
+	if err != nil {
+		return nil, err
+	}
+
+	return approved, approved.reserve(ctx)
+}
+
+func bulkApprovalOutcome(results []BulkActionResult) string {
+	completed := 0
+	for _, result := range results {
+		if result.Status == "unknown" {
+			return "unknown"
+		}
+		if result.Status == "completed" {
+			completed++
+		}
+	}
+	switch completed {
+	case len(results):
+		return "success"
+	case 0:
+		return "failure"
+	default:
+		return "partialSuccess"
+	}
 }
 
 func (h *recordOnlyHandler[T, Result]) RunBulk(ctx context.Context, resource *Resource[T], selection *RecordSelection[T], options ...BulkActionOption) ([]BulkActionResult, error) {

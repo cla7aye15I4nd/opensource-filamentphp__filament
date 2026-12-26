@@ -62,6 +62,8 @@ class Modal extends Surface
     /** @var string | Expression<string> | Closure(mixed ...): string | null */
     protected string | Expression | Closure | null $submitActionLabel = null;
 
+    protected ?string $defaultSubmitActionLabel = null;
+
     /** @var string | Expression<string> | Closure(mixed ...): string | null */
     protected string | Expression | Closure | null $cancelActionLabel = null;
 
@@ -239,7 +241,7 @@ class Modal extends Surface
 
     protected function defaultSubmitLabel(): string
     {
-        return $this->applyForm === null ? 'Confirm' : 'Submit';
+        return $this->defaultSubmitActionLabel ?? ($this->applyForm === null ? 'Confirm' : 'Submit');
     }
 
     /**
@@ -253,6 +255,39 @@ class Modal extends Surface
         $modal->heading ??= $heading;
 
         return $modal;
+    }
+
+    /**
+     * @internal
+     * @param  string | Closure(Context, string): string  $label
+     */
+    public function withDefaultSubmitActionLabel(string | Closure $label): static
+    {
+        $modal = clone $this;
+
+        if ($label instanceof Closure) {
+            if ($this->submitActionLabel === null) {
+                $modal->submitActionLabel(fn (Context $context): string => $label($context, $this->defaultSubmitLabel()));
+            }
+        } else {
+            $modal->defaultSubmitActionLabel = $label;
+        }
+
+        return $modal;
+    }
+
+    /**
+     * @internal
+     * @return array<string, mixed>
+     */
+    public function confirmation(Context $context, string $label): array
+    {
+        return [
+            'heading' => $context->evaluate($this->heading ?? $label),
+            'description' => $context->evaluate($this->description ?? 'Are you sure you would like to do this?'),
+            'submitActionLabel' => $context->evaluate($this->submitActionLabel ?? $this->defaultSubmitActionLabel ?? $label),
+            'cancelActionLabel' => $context->evaluate($this->cancelActionLabel ?? 'Cancel'),
+        ];
     }
 
     /** @internal */

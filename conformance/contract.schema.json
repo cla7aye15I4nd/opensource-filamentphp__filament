@@ -9754,6 +9754,196 @@
             "additionalProperties": false,
             "description": "A labelled read-only value. Entries have no field name or form state."
         },
+        "ApprovalTimelineEntryData": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "description": "The label of the action that needs approval."
+                },
+                "requester": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "`null` when the requester no longer exists."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "pending",
+                        "approved",
+                        "rejected",
+                        "changesRequested"
+                    ]
+                },
+                "superseded": {
+                    "type": "boolean",
+                    "description": "A newer request replaced this one, which keeps its decision but no longer authorizes the action."
+                },
+                "input": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string"
+                            },
+                            "label": {
+                                "type": "string"
+                            },
+                            "value": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "required": [
+                            "name",
+                            "label",
+                            "value"
+                        ],
+                        "additionalProperties": false
+                    },
+                    "description": "Only the inputs this viewer may read. Empty when the reviewer applies changes."
+                },
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string"
+                            },
+                            "label": {
+                                "type": "string"
+                            },
+                            "original": {
+                                "$ref": "#/definitions/FormValue"
+                            },
+                            "suggested": {
+                                "$ref": "#/definitions/FormValue"
+                            },
+                            "reviewed": {
+                                "$ref": "#/definitions/FormValue",
+                                "description": "The value the reviewer applied. A `null` value means the field was cleared."
+                            },
+                            "current": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "required": [
+                            "name",
+                            "label",
+                            "original",
+                            "suggested",
+                            "current"
+                        ],
+                        "additionalProperties": false
+                    },
+                    "description": "Present when the reviewer applies changes, even if no fields are visible."
+                },
+                "hiddenFields": {
+                    "type": "number",
+                    "description": "Changes to fields the viewer can't read."
+                },
+                "reviewer": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "`null` before a decision, or when the reviewer no longer exists."
+                },
+                "decidedAt": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "explanation": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "outcome": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "enum": [
+                        "unknown",
+                        "accepted",
+                        "success",
+                        "partialSuccess",
+                        "failure",
+                        "halt",
+                        "cancel",
+                        null
+                    ],
+                    "description": "How the approved run ended, or `null` before it runs."
+                },
+                "canDecide": {
+                    "type": "boolean",
+                    "description": "Reject or request changes, or approve if the requester runs the action."
+                },
+                "canApply": {
+                    "type": "boolean",
+                    "description": "Open the `applyApproval` surface to approve and apply changes."
+                },
+                "canRun": {
+                    "type": "boolean",
+                    "description": "Run the approved request with the source's `run` method, after confirmation."
+                },
+                "confirmation": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "color": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "heading": {
+                            "type": "string"
+                        },
+                        "description": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "submitActionLabel": {
+                            "type": "string"
+                        },
+                        "cancelActionLabel": {
+                            "type": "string"
+                        }
+                    },
+                    "required": [
+                        "cancelActionLabel",
+                        "description",
+                        "heading",
+                        "submitActionLabel"
+                    ],
+                    "description": "The action's confirmation, when the requester can run it."
+                }
+            },
+            "required": [
+                "action",
+                "requester",
+                "status",
+                "superseded",
+                "input",
+                "reviewer",
+                "decidedAt",
+                "explanation",
+                "outcome",
+                "canDecide",
+                "canRun"
+            ],
+            "additionalProperties": false,
+            "description": "An approval request's `data` in a `Timeline` source of type `approvals`. The `filament:approval-requested` notification refreshes this source after submission."
+        },
         "HintProps": {
             "type": "object",
             "properties": {
@@ -9844,83 +10034,6 @@
             ],
             "additionalProperties": false,
             "description": "Text and icons shown before and after a field's input."
-        },
-        "ProposalEntry": {
-            "type": "object",
-            "properties": {
-                "proposer": {
-                    "type": [
-                        "string",
-                        "null"
-                    ]
-                },
-                "status": {
-                    "type": "string",
-                    "enum": [
-                        "open",
-                        "applied",
-                        "dismissed"
-                    ]
-                },
-                "fields": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string"
-                            },
-                            "label": {
-                                "type": "string"
-                            },
-                            "original": {
-                                "$ref": "#/definitions/FormValue"
-                            },
-                            "suggested": {
-                                "$ref": "#/definitions/FormValue"
-                            },
-                            "current": {
-                                "$ref": "#/definitions/FormValue"
-                            }
-                        },
-                        "required": [
-                            "name",
-                            "label",
-                            "original",
-                            "suggested",
-                            "current"
-                        ],
-                        "additionalProperties": false
-                    },
-                    "description": "Each suggested change, with the value the proposer saw and the saved value now."
-                },
-                "hiddenFields": {
-                    "type": "number",
-                    "description": "Changes to fields the viewer can't read."
-                },
-                "decidedBy": {
-                    "type": [
-                        "string",
-                        "null"
-                    ]
-                },
-                "canApply": {
-                    "type": "boolean"
-                },
-                "canDismiss": {
-                    "type": "boolean"
-                }
-            },
-            "required": [
-                "proposer",
-                "status",
-                "fields",
-                "hiddenFields",
-                "canApply",
-                "canDismiss"
-            ],
-            "additionalProperties": false,
-            "description": "A stored suggestion after checking which fields the viewer can read."
         },
         "DiscussionProps": {
             "type": "object",

@@ -106,7 +106,11 @@ function importProject(Project $project, User $buyer, string $batch, string $nam
 }
 ```
 
-Use `Actor::agent('catalogue-assistant')` for an agent or `Actor::user($user)` for a person. In a worker, pass the original guard to `requestedBy($buyer, 'buyers')` or `Actor::user($user, 'buyers')`. A panel form save records the signed-in user as the actor, with the source `panel`, unless it runs inside your own `Change`. Writes in `afterSave()` and other work after the commit aren't part of it. Filament never assumes the signed-in user did any other write.
+Use `Actor::agent('catalogue-assistant')` for an agent or `Actor::user($user)` for a person. In a worker, pass the original guard to `requestedBy($buyer, 'buyers')` or `Actor::user($user, 'buyers')`.
+
+A panel form save records the signed-in user as the actor, with the source `panel`, unless it runs inside your own `Change`. Writes in `afterSave()` and other work after the commit aren't part of it. Filament never assumes the signed-in user did any other write.
+
+An [approved action](../actions/approvals#running-an-approved-action) records its requester as the actor, with the source `approval` and the approval request ID as the group. When a [reviewer applies changes](../actions/approvals#letting-the-reviewer-apply-changes), Filament records the reviewer as the actor and the requester separately.
 
 Reuse the group ID for writes from the same import. Everyone who can see any change in an entry can see its source, group, reason and attribution, so keep restricted values out of that information.
 

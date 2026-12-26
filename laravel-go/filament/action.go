@@ -15,11 +15,9 @@ import (
 // Action is the builder shared by actions.NewAction and account page links.
 type Action struct {
 	ActionBase[*Action]
-	registered      bool
-	sort            Prop[int]
-	tenantPage      func(*Panel) *tenantScreen
-	proposals       *Proposals
-	proposalBinding *proposalBinding
+	registered bool
+	sort       Prop[int]
+	tenantPage func(*Panel) *tenantScreen
 	// lookup is the registration a placement from LookupAction comes from.
 	lookup *actionLookup
 }
@@ -123,6 +121,8 @@ type ActionBase[Self any] struct {
 	requiresReadIdentifier                          bool
 	retryable                                       bool
 	receipts                                        *receiptMethods
+	approval                                        *Approval
+	approvals                                       *approvalMethods
 	submit                                          any
 	refreshForm                                     any
 	refreshOnly                                     []string
@@ -368,11 +368,14 @@ func (a *ActionBase[Self]) FailureRedirectURL[V textSetting](url V) Self {
 // for a read. A form requires a write.
 func (a *ActionBase[Self]) Action(handler Method) Self {
 	if a.isRegistered != nil {
+		// A replaced operation on a copy no longer reaches the shared handler.
 		a.retryable = false
+		a.approval = nil
 	}
 	a.isRegistered = nil
 	a.recordBinding = nil
 	a.receipts = nil
+	a.approvals = nil
 	a.resourceAction = nil
 	a.requiresRecordLock = false
 	a.handler, a.url, a.submit, a.close = handler, Prop[string]{}, nil, false
@@ -715,6 +718,18 @@ func (a *ActionBase[Self]) configuredModal() modalSettings {
 	return defaultModalSettings(a.newFooter)
 }
 
+func (a *ActionBase[Self]) modalWithHeading(label anyProp) modalSettings {
+	modal := a.configuredModal()
+	if modal.heading == nil {
+		modal.heading = label
+		if a.resourceAction != nil && a.resourceAction.heading != nil {
+			modal.heading = a.resourceAction.heading
+		}
+	}
+
+	return modal
+}
+
 func (a *ActionBase[Self]) configuredSurfaces() (surfaceSet, error) {
 	if a.resourceAction != nil && a.isRegistered == nil {
 		return nil, errors.New("filament: register the resource action and place it with actions.Lookup")
@@ -755,7 +770,7 @@ func (a *ActionBase[Self]) configuredSurfaces() (surfaceSet, error) {
 		return nil, fmt.Errorf("filament: a repeater's %s action runs in the browser, so it can't open a modal", a.handler.repeaterOperation)
 	}
 
-	modal := a.configuredModal()
+	modal := a.modalWithHeading(a.label)
 	if a.actionSchema != nil {
 		if a.hasOperation() && !a.handler.writes {
 			return nil, errors.New("filament: an action form requires a writing action")
@@ -769,6 +784,11 @@ func (a *ActionBase[Self]) configuredSurfaces() (surfaceSet, error) {
 			modal.persistsForm = a.handler.persistsForm
 			modal.fillUsing = a.fillUsing
 			modal.applyForm = "form"
+			if a.approvals != nil && a.approvals.form != nil {
+				modal.hasActionForm = false
+				modal.lazy = new(true)
+				modal.schema = schemaSetting(a.approvals.form)
+			}
 			if len(a.fill) > 0 {
 				modal.fill = map[string]map[string]any{"form": a.fill}
 			}
@@ -788,11 +808,9 @@ func (a *ActionBase[Self]) configuredSurfaces() (surfaceSet, error) {
 			return nil, errors.New("filament: configure the operation on the action or the modal form, not both")
 		}
 	}
-	if modal.heading == nil {
-		modal.heading = a.label
-		if a.resourceAction != nil && a.resourceAction.heading != nil {
-			modal.heading = a.resourceAction.heading
-		}
+	if a.approvals != nil && modal.submitActionLabel == nil {
+		submit, _ := modal.defaultLabels()
+		modal.submitActionLabel = a.approvals.submitLabel(cmp.Or(modal.defaultSubmitActionLabel, submit))
 	}
 	surfaces := surfaceSet{}
 	maps.Copy(surfaces, a.surfaces)

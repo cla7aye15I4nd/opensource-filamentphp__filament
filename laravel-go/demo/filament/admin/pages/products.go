@@ -6,7 +6,6 @@ import (
 	"github.com/filamentphp/filament-laravel-go"
 	"github.com/filamentphp/filament-laravel-go/actions"
 	"github.com/filamentphp/filament-laravel-go/infolists"
-	"github.com/filamentphp/filament-laravel-go/proposals"
 	"github.com/filamentphp/filament-laravel-go/schemas"
 
 	"app/models"
@@ -36,7 +35,7 @@ func Products(products *filament.Resource[models.Product]) *filament.Page {
 
 			return record.Name, nil
 		}).Key("product").Subject(product).
-			Description("Anyone can suggest a correction. Only price managers can apply it.").
+			Description("Staff can request corrections. Price managers can review requests or make corrections directly.").
 			Schema([]filament.Component{
 				infolists.NewTextEntry("price").Prefix("£").State(productState(func(product *models.Product) any {
 					return strconv.FormatFloat(product.Price, 'f', 2, 64)
@@ -44,8 +43,8 @@ func Products(products *filament.Resource[models.Product]) *filament.Page {
 				infolists.NewTextEntry("stock").Label("In stock").State(productState(func(product *models.Product) any {
 					return product.Stock
 				})),
-				correct.Suggest(),
-				schemas.NewTimeline().Sources([]filament.TimelineSource{proposals.ForRecord(products)}),
+				correct,
+				schemas.NewTimeline().Sources([]filament.TimelineSource{actions.ApprovalsForRecord(products)}),
 			}),
 	})
 }

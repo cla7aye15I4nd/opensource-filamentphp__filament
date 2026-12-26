@@ -77,8 +77,14 @@ trait HasActions
     {
         $action = $this->registeredActions()[$name] ?? throw new LogicException("Unknown action [{$name}].");
 
-        return $action->copyForConfiguration()->bindRegistration(function (?Context $context) use ($name, $action): void {
+        return $action->copyForConfiguration()->bindRegistration(function (?Context $context, bool $forApproval = false) use ($name, $action): void {
             $registered = ($this->registeredActions[$name] ?? null) === $action;
+
+            // A saved request must not bring another panel's handler or permissions with it.
+            if ($forApproval && request()->route('filamentPanel') !== null) {
+                $panel = Panel::fromRequest(request());
+                abort_unless($registered && ($this instanceof Resource ? $panel->hasRegisteredResource($this) : $panel === $this), 404);
+            }
 
             if ($context !== null) {
                 abort_unless($registered && (! $this instanceof Panel || Panel::fromRequest($context->request) === $this), 404);

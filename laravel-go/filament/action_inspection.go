@@ -26,6 +26,16 @@ func (r registeredAction) inspectionFacts(run *inspectionRun, resource ResourceR
 	if action.retryable {
 		retries = fixedFact(true)
 	}
+	approval := noneFact()
+	if action.approval != nil {
+		approval = fixedFact(true)
+		if len(action.approval.sharedPanels) > 0 {
+			facts["approvalPanels"] = action.approval.sharedPanels
+		}
+		if action.approval.authorizeDirectRun.call != nil {
+			approval = run.dynamic("AuthorizeDirectRunUsing() callback", nil)
+		}
+	}
 
 	if ui != nil {
 		ui["authorize"] = noneFact()
@@ -38,6 +48,7 @@ func (r registeredAction) inspectionFacts(run *inspectionRun, resource ResourceR
 		ui["hidden"] = settingFact(run, action.hidden, "Hidden")
 		ui["disabled"] = settingFact(run, action.disabled, "Disabled")
 		ui["confirmation"] = action.inspectConfirmation(run)
+		ui["approval"] = approval
 		ui["rateLimit"] = rateLimitFact(action.limits)
 		ui["readIdentifier"] = noneFact()
 		if action.requiresReadIdentifier {
@@ -59,6 +70,7 @@ func (r registeredAction) inspectionFacts(run *inspectionRun, resource ResourceR
 			"hidden":         noneFact(),
 			"disabled":       noneFact(),
 			"confirmation":   noneFact(),
+			"approval":       approval,
 			"rateLimit":      noneFact(),
 			"readIdentifier": noneFact(),
 			"retries":        retries,

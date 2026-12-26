@@ -116,7 +116,7 @@ func recordScope(ctx context.Context) (string, string, error) {
 
 func (r *Resource[T]) actionRecord(ctx context.Context, key any, action *Action, identifier *string) (T, error) {
 	check := action.requiresReadIdentifier || identifier != nil
-	record, err := r.findModel(ctx, key, action.requiresRecordLock || check)
+	record, err := r.findModel(ctx, key, action.requiresRecordLock || action.approval != nil || check)
 	if err != nil || !check {
 		return record, err
 	}

@@ -496,6 +496,7 @@ pub(crate) struct Verified {
     pub(crate) model: Instance,
     pub(crate) key: String,
     pub(crate) identity: String,
+    pub(crate) approval_identity: fn(&Instance) -> laravel::Result<(&'static str, String)>,
     pub(crate) allows:
         for<'a> fn(&'a (dyn Any + Sync), &'a (dyn Any + Sync)) -> BoxFuture<'a, bool>,
 }
@@ -510,6 +511,10 @@ impl Verified {
             model: Arc::new(tenant.clone()),
             key: T::META.key.get(tenant).to_string(),
             identity: serde_json::to_string(&(T::META.table, T::META.key.get(tenant)))?,
+            approval_identity: |model| {
+                let tenant = model.downcast_ref::<T>().or_abort(403)?;
+                Ok((type_name::<T>(), crate::history::subject(tenant)?))
+            },
             allows: |user, tenant| {
                 let user = (user as &dyn Any).downcast_ref::<User>();
                 let tenant = (tenant as &dyn Any).downcast_ref::<T>();

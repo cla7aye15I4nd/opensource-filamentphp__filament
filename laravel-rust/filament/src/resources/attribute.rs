@@ -189,6 +189,39 @@ impl<A> Attributes<A> {
                 name.resolve::<M>()?;
             }
         }
+        Self::visit_declared::<M>(attributes, access, |attribute, name, allowed| {
+            if !allowed
+                || only.is_some_and(|names| !names.iter().any(|item| item.name == name))
+                || !(attribute.readable.0)(access)
+            {
+                return Ok(());
+            }
+            visit(attribute)
+        })
+    }
+
+    // The declared attribute names, and those the caller may read.
+    pub(super) fn access<M: Model>(
+        attributes: Option<&Self>,
+        access: &A,
+    ) -> laravel::Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let (mut declared, mut readable) = (BTreeSet::new(), BTreeSet::new());
+        Self::visit_declared::<M>(attributes, access, |attribute, name, allowed| {
+            declared.insert(name.to_owned());
+            if allowed && (attribute.readable.0)(access) {
+                readable.insert(name.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok((declared, readable))
+    }
+
+    // Visits every declared attribute with whether its group is readable.
+    fn visit_declared<M: Model>(
+        attributes: Option<&Self>,
+        access: &A,
+        mut visit: impl FnMut(&Attribute<A>, &str, bool) -> laravel::Result<()>,
+    ) -> laravel::Result<()> {
         let dynamic = attributes
             .and_then(|attributes| attributes.using.as_ref())
             .map(|select| select(access));
@@ -206,13 +239,7 @@ impl<A> Attributes<A> {
                         "invalid or duplicate resource attribute [{name}]"
                     )));
                 }
-                if !allowed
-                    || only.is_some_and(|names| !names.iter().any(|item| item.name == name))
-                    || !(attribute.readable.0)(access)
-                {
-                    continue;
-                }
-                visit(attribute)?;
+                visit(attribute, name, allowed)?;
             }
         }
         Ok(())

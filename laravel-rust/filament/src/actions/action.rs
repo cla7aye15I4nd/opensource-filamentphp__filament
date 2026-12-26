@@ -21,6 +21,10 @@ use serde_json::{Map, Value, json};
 #[cfg(feature = "database")]
 pub(crate) use self::inspection::ActionExposure;
 #[cfg(feature = "database")]
+use super::approval::{ApprovalBinding, ApprovalConfig};
+#[cfg(feature = "database")]
+use super::delete_action;
+#[cfg(feature = "database")]
 use super::handle::RecordBinding;
 use super::handle::Signature;
 #[cfg(feature = "database")]
@@ -55,10 +59,12 @@ struct Lifecycle {
     transaction: bool,
     #[cfg(feature = "database")]
     receipts: Option<BoundReceipts>,
+    #[cfg(feature = "database")]
+    approvals: Option<ApprovalBinding>,
 }
 
 impl Lifecycle {
-    fn wrap(self, method: Method, validated: bool, call: Call) -> Method {
+    fn wrap(self, method: Method, validated: bool, call: Call, approvals: bool) -> Method {
         let lifecycle = Arc::new(self);
         Method {
             mode: match method.mode {
@@ -81,6 +87,10 @@ impl Lifecycle {
                     } else {
                         context.with_arguments(arguments.clone())
                     };
+                    // Only an action that requires approval may be run with one.
+                    if !approvals && context.arguments().contains_key("approvalId") {
+                        return Err(laravel::abort(409));
+                    }
                     // A shared handler only receives form data, never browser method arguments.
                     let arguments = if matches!(call, Call::Shared(_)) && !validated {
                         Map::new()
@@ -426,6 +436,8 @@ pub struct Action {
     #[cfg(feature = "database")]
     pub(crate) api: Option<crate::subject::Instance>,
     #[cfg(feature = "database")]
+    pub(crate) approval: Option<Arc<ApprovalConfig>>,
+    #[cfg(feature = "database")]
     pub(crate) result_guard: Option<crate::subject::Instance>,
     #[cfg(feature = "database")]
     pub(super) result_projection: Option<crate::subject::Instance>,
@@ -437,10 +449,6 @@ pub struct Action {
     pub(crate) requires_record_lock: bool,
     #[cfg(feature = "database")]
     pub(super) prebuilt: Option<Box<Prebuilt>>,
-    #[cfg(feature = "database")]
-    pub(crate) proposals: Option<crate::proposals::Erased>,
-    #[cfg(feature = "database")]
-    pub(super) suggestion: Option<crate::proposals::Suggestion>,
     /// The registered definition this is a placement of.
     #[cfg(feature = "database")]
     pub(crate) registration: Option<Weak<Action>>,
@@ -537,6 +545,8 @@ impl Action {
             #[cfg(feature = "database")]
             api: None,
             #[cfg(feature = "database")]
+            approval: None,
+            #[cfg(feature = "database")]
             result_guard: None,
             #[cfg(feature = "database")]
             result_projection: None,
@@ -548,10 +558,6 @@ impl Action {
             requires_record_lock: false,
             #[cfg(feature = "database")]
             prebuilt: None,
-            #[cfg(feature = "database")]
-            proposals: None,
-            #[cfg(feature = "database")]
-            suggestion: None,
             #[cfg(feature = "database")]
             registration: None,
             #[cfg(feature = "database")]
@@ -599,12 +605,110 @@ impl Action {
         self.component.key.as_deref().unwrap_or_default()
     }
 
+    #[cfg(feature = "database")]
+    pub(super) async fn resolve_label(&self, context: &Context) -> laravel::Result<String> {
+        self.label.resolve(context).await
+    }
+
+    #[cfg(feature = "database")]
+    pub(super) async fn run_confirmation(
+        &self,
+        context: &Context,
+        label: &str,
+        model_label: &str,
+    ) -> laravel::Result<Value> {
+        let default;
+        let modal = if let Some(modal) = self.component.surfaces.configured_modal() {
+            modal
+        } else {
+            default = match self.handler_kind {
+                Some(
+                    HandlerKind::BuiltIn(_, ResourceAbility::Delete)
+                    | HandlerKind::Using(ResourceAbility::Delete),
+                ) => Modal::new().heading(delete_action::heading(model_label)),
+                _ => Modal::new(),
+            };
+            &default
+        };
+        let mut presentation = modal.presentation(context, Some(label)).await?;
+        if let Some(color) = &self.color {
+            presentation = presentation.prop("color", color, context).await?;
+        }
+        Ok(Value::Object(presentation.values))
+    }
+
+    // The labels of the action form's fields at the top of its state, which name their inputs
+    // elsewhere. Layout components such as sections and grids don't add to an input's path.
+    #[cfg(feature = "database")]
+    pub(super) async fn input_labels(
+        &self,
+        context: &Context,
+    ) -> laravel::Result<BTreeMap<String, String>> {
+        use crate::schemas::Inner;
+
+        let mut labels = BTreeMap::new();
+        let Some(schema) = &self.schema else {
+            return Ok(labels);
+        };
+        let mut pending: Vec<_> = schema
+            .resolve(context)
+            .await?
+            .components
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
+        while let Some(component) = pending.pop() {
+            match &*component.0 {
+                Inner::Field(field) => {
+                    let label = field.base().label.resolve(context).await?;
+                    labels.entry(field.name().to_owned()).or_insert(label);
+                }
+                Inner::Node(node) if node.nested_state_path().is_none_or(str::is_empty) => {
+                    let children = node.schema.resolve(context).await?;
+                    pending.extend(children.components.iter().rev().cloned());
+                }
+                Inner::Node(_) | Inner::Form(_) => {}
+            }
+        }
+        Ok(labels)
+    }
+
+    // Send the action's success popup and return its redirect outside the modal.
+    #[cfg(feature = "database")]
+    pub(super) async fn approved_run_feedback(
+        &self,
+        context: &Context,
+    ) -> laravel::Result<Option<String>> {
+        if let Some(feedback) = self.feedback.get("successNotification") {
+            let notification = match feedback {
+                Feedback::Title(title) => Notification::new()
+                    .title(title.resolve(context).await?)
+                    .success(),
+                Feedback::Message(message) => message.resolve(context).await?,
+            };
+            notification.send(context.request())?;
+        }
+        if let Some(url) = &self.settings.success_redirect_url {
+            return url.resolve(context).await.map(Some);
+        }
+        match self
+            .prebuilt
+            .as_ref()
+            .and_then(|defaults| defaults.redirect.as_ref())
+        {
+            Some(url) => url.resolve(context).await,
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn placement(&self) -> Self {
         #[cfg(not(feature = "database"))]
         return self.clone();
         #[cfg(feature = "database")]
         Self {
             api: None,
+            approval: None,
             result_guard: None,
             result_projection: None,
             requires_read_identifier: false,
@@ -616,64 +720,17 @@ impl Action {
         #[cfg(feature = "database")]
         {
             self.api = None;
+            self.approval = None;
             self.result_guard = None;
             self.result_projection = None;
             self.record = None;
             self.requires_read_identifier = false;
             self.requires_record_lock = false;
             self.prebuilt = None;
-            self.suggestion = None;
             self.registration = None;
             self.handler_kind = None;
         }
         self.operation = operation;
-    }
-
-    /// Returns a copy that stores the submitted changes as a proposal for someone else to review,
-    /// instead of running the action. Its form holds the proposal attributes' fields and asks
-    /// the user to review saves made while it's open. Suggesting needs view access to the
-    /// record and the [`Suggest`](crate::proposals::Operation::Suggest) operation, never
-    /// permission to run the action. The copy's key ends in `Suggestion`, such as
-    /// `correctSuggestion`, so the action and its copy can share a schema.
-    ///
-    /// # Panics
-    /// Panics unless this is a placement of a registered action with proposals, from
-    /// [`for_subject()`](super::ActionHandle::for_subject).
-    #[cfg(feature = "database")]
-    #[must_use]
-    pub fn suggest(mut self) -> Self {
-        let suggestion = self.suggestion.take().expect(
-            "call suggest() on a for_subject() placement of a registered action with proposals()",
-        );
-        (suggestion.0)(self)
-    }
-
-    #[cfg(feature = "database")]
-    pub(crate) fn into_suggestion(
-        mut self,
-        authorized: Prop<bool>,
-        modal: Modal,
-        redirect: Prop<String>,
-    ) -> Self {
-        // The action and its suggestion can share a schema.
-        let key = format!("{}Suggestion", self.name());
-        // The suggestion's own form replaces the action's form, fill and handler.
-        self.operation = None;
-        self.schema = None;
-        self.fill = None;
-        self.record = None;
-        self.prebuilt = None;
-        self.retryable = false;
-        self.requires_record_lock = false;
-        self.requires_read_identifier = false;
-        self.lifecycle.transaction = false;
-        self.lifecycle.before = None;
-        self.lifecycle.after = None;
-        self.lifecycle.receipts = None;
-        self.registration = None;
-        self.component.authorized = Some(Arc::new(authorized));
-        self.settings.success_redirect_url.get_or_insert(redirect);
-        self.key(key).label("Suggest changes").modal(modal)
     }
 
     /// Attaches a typed handler for application code. This doesn't expose a browser method.
@@ -702,6 +759,55 @@ impl Action {
     pub(super) fn with_receipts(mut self, receipts: BoundReceipts) -> Self {
         self.lifecycle.receipts = Some(receipts);
         self
+    }
+
+    #[cfg(feature = "database")]
+    pub(super) fn with_approvals(mut self, approvals: ApprovalBinding) -> Self {
+        self.lifecycle.approvals = Some(approvals);
+        self
+    }
+
+    #[cfg(feature = "database")]
+    pub(super) fn default_submit_label(&self, label: &'static str) -> Prop<String> {
+        self.lifecycle
+            .approvals
+            .as_ref()
+            .map_or_else(|| label.into(), |approval| approval.submit_label(label))
+    }
+
+    #[cfg(feature = "database")]
+    pub(super) fn review_form(&mut self, form: Form, readable: Prop<bool>) {
+        let authorized = self.component.authorized.take();
+        self.component.authorized = Some(Arc::new(Prop::from(move |context: Context| {
+            let authorized = authorized.clone();
+            let readable = readable.clone();
+            async move {
+                if let Some(guard) = authorized
+                    && !guard.resolve(&context).await?
+                {
+                    return Ok(false);
+                }
+                readable.resolve(&context).await
+            }
+        })));
+        self.fill = Some(Fill::Server(Box::new(form)));
+        self.component.surfaces.modal().surface.lazy = Some(true);
+    }
+
+    #[cfg(feature = "database")]
+    pub(super) async fn allows_review<M: Model>(
+        &self,
+        context: &Context,
+        record: &M,
+    ) -> laravel::Result<bool> {
+        let context = context.clone().with_fresh_record(record.clone());
+        if let Some(guard) = &self.component.authorized
+            && !guard.resolve(&context).await?
+        {
+            return Ok(false);
+        }
+        Ok(!self.component.hidden.resolve(&context).await?
+            && !self.component.disabled.resolve(&context).await?)
     }
 
     #[cfg(feature = "database")]
@@ -1335,6 +1441,8 @@ impl Action {
             }
             props = props.insert("refreshForm", target);
         }
+        #[cfg(feature = "database")]
+        let approvals = self.lifecycle.approvals.clone();
         self.configure_operation()?;
         if matches!(
             self.operation,
@@ -1347,21 +1455,20 @@ impl Action {
             props = props.insert("validateParentForm", true);
         }
         if self.component.surfaces.has_modal() {
+            let modal = self.component.surfaces.modal();
+            #[cfg(feature = "database")]
+            if let Some(approval) = approvals {
+                modal.with_submit_defaults(approval.submit_label(modal.submit_label()), None);
+            }
             #[cfg(feature = "database")]
             if let Some(heading) = self
                 .prebuilt
                 .as_ref()
                 .and_then(|defaults| defaults.heading.as_ref())
             {
-                self.component
-                    .surfaces
-                    .modal()
-                    .with_default_heading(heading);
+                modal.with_default_heading(heading);
             }
-            self.component
-                .surfaces
-                .modal()
-                .with_default_heading(&self.label);
+            modal.with_default_heading(&self.label);
             props = props.insert("surface", "modal");
             if self.hidden_trigger {
                 props = props.insert("hiddenTrigger", true);
@@ -1439,8 +1546,22 @@ impl Action {
             #[cfg(feature = "database")]
             let receipts = self.lifecycle.receipts.take();
             #[cfg(feature = "database")]
-            let limit = receipts.as_ref().and_then(|_| self.lifecycle.limit.take());
-            *method = mem::take(&mut self.lifecycle).wrap(method.clone(), validated, call.clone());
+            let approvals = self.lifecycle.approvals.take();
+            #[cfg(feature = "database")]
+            let requires_approval = approvals.is_some();
+            #[cfg(not(feature = "database"))]
+            let requires_approval = false;
+            // Check the limit before a receipt is claimed or an approval is reserved.
+            #[cfg(feature = "database")]
+            let limit = (receipts.is_some() || requires_approval)
+                .then(|| self.lifecycle.limit.take())
+                .flatten();
+            *method = mem::take(&mut self.lifecycle).wrap(
+                method.clone(),
+                validated,
+                call.clone(),
+                requires_approval,
+            );
             #[cfg(feature = "database")]
             if let Some(prebuilt) = &self.prebuilt {
                 prebuilt.guard(method);
@@ -1448,6 +1569,10 @@ impl Action {
             #[cfg(feature = "database")]
             if let Some(record) = &self.record {
                 *method = (record.wrap)(method.clone(), validated);
+            }
+            #[cfg(feature = "database")]
+            if let Some(approvals) = &approvals {
+                approvals.wrap_run(method, validated);
             }
             #[cfg(feature = "database")]
             if let Call::Shared(registered) = call {
@@ -1459,6 +1584,7 @@ impl Action {
                     Arc::clone(registered),
                     limit,
                 );
+                ApprovalBinding::wrap(method, approvals, validated, Arc::clone(registered));
             }
             #[cfg(feature = "database")]
             if let Some(prebuilt) = &self.prebuilt {

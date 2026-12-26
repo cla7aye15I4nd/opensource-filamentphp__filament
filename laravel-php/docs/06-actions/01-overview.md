@@ -319,6 +319,8 @@ Action::make('leaveEditor')
 
 You may pass a condition to skip a simple confirmation. A modal with content or a form still opens. See [customizing a modal](modals#customizing-a-modal) to change the heading or buttons.
 
+To require someone else's decision before an action runs, see [approvals](approvals). Approval never replaces confirmation.
+
 ## Collecting input before running an action
 
 Use `schema()` on a writing action to collect input in a modal. Filament creates the form and passes the validated data to the handler.
@@ -598,7 +600,7 @@ php artisan vendor:publish --tag=filament-actions-migrations
 php artisan migrate
 ```
 
-Use `retryable()` on a registered resource action. Use `authorizeResultUsing()` to check current permissions and any required approval without running the handler:
+Use `retryable()` on a registered resource action and `authorizeResultUsing()` to check permission to read the result without running the handler. Filament separately rechecks any [approval requirement](approvals) on each attempt and result lookup:
 
 ```php
 use App\Actions\RenameProject;

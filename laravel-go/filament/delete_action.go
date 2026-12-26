@@ -6,7 +6,10 @@ import "go.laravel.com/model"
 func NewDeleteAction() *Action {
 	action := NewAction("delete").Label("Delete").Color(ColorDanger).KeyBindings("mod+d").
 		RequiresConfirmation(true).SuccessNotificationTitle("Deleted").
-		Modal(func(modal *Modal) { modal.Icon(HeroiconOutlinedTrash).SubmitActionLabel("Delete") })
+		Modal(func(modal *Modal) {
+			modal.Icon(HeroiconOutlinedTrash)
+			modal.defaultSubmitActionLabel = "Delete"
+		})
 	action.requiresRecordLock = true
 	action.resourceAction = &resourceAction{
 		failure: "The record could not be deleted.",

@@ -5,12 +5,16 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use laravel::OrAbort;
+#[cfg(feature = "database")]
+use laravel::auth::Access;
 use laravel::auth::Authenticatable;
 #[cfg(feature = "database")]
 use laravel::model::{Model, ModelNotFound};
 #[cfg(feature = "database")]
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+#[cfg(feature = "database")]
+use serde_json::{Map, Value};
 
 use super::Action;
 #[cfg(feature = "database")]
@@ -18,8 +22,15 @@ use super::ActionReceipts;
 #[cfg(feature = "database")]
 use super::action::HandlerKind;
 #[cfg(feature = "database")]
+use super::approval::{
+    ApprovalBinding, Guarded, Owner, Snapshot, approved, ensure_approved, page_outcome,
+    run_approved,
+};
+#[cfg(feature = "database")]
 use super::receipts::{BoundReceipts, Guard, Pending, Target};
 use crate::Panel;
+#[cfg(feature = "database")]
+use crate::props::Prop;
 #[cfg(feature = "database")]
 use crate::resources::Resource;
 use crate::schemas::Method;
@@ -70,9 +81,13 @@ impl<F, S: Signature> ActionHandle<F, S> {
     pub(super) fn new(action: Action, handler: F) -> Self {
         #[cfg(feature = "database")]
         let action = action.with_handler_kind(HandlerKind::Function(type_name::<F>()));
+        Self::from_parts(Arc::new(action), Arc::new(handler))
+    }
+
+    pub(super) fn from_parts(action: Arc<Action>, handler: Arc<F>) -> Self {
         Self {
-            action: Arc::new(action),
-            handler: Arc::new(handler),
+            action,
+            handler,
             signature: PhantomData,
         }
     }
@@ -91,16 +106,20 @@ where
         Owner: HasActions<(A,)>,
     {
         self.require(owner)?;
+        #[cfg(feature = "database")]
+        if let Some(required) = self.action.approval::<A, ()>()? {
+            required.require_direct(access, None, None).await?;
+        }
         let handler = (self.handler)(access);
         #[cfg(feature = "database")]
-        let pending = self.pending_receipt(owner, access, ())?;
+        let pending = self.pending_receipt(owner, access, (), None)?;
         #[cfg(feature = "database")]
         let handler = Pending::run(pending.as_ref(), handler);
         handler.await
     }
 }
 
-impl<F, A: 'static, I, R: 'static> ActionHandle<F, ((A,), (I,), R)>
+impl<F, A: 'static, I: 'static, R: 'static> ActionHandle<F, ((A,), (I,), R)>
 where
     F: AsyncFn(&A, I) -> laravel::Result<R>,
 {
@@ -113,9 +132,13 @@ where
         Owner: HasActions<(A,)>,
     {
         self.require(owner)?;
+        #[cfg(feature = "database")]
+        if let Some(required) = self.action.approval::<A, ()>()? {
+            required.require_direct(access, None, None).await?;
+        }
         let handler = (self.handler)(access, input);
         #[cfg(feature = "database")]
-        let pending = self.pending_receipt(owner, access, ())?;
+        let pending = self.pending_receipt(owner, access, (), None)?;
         #[cfg(feature = "database")]
         let handler = Pending::run(pending.as_ref(), handler);
         handler.await
@@ -137,12 +160,18 @@ impl<F, A: Authenticatable, Input: 'static, R: 'static> ActionHandle<F, ((A,), I
         let handler = Arc::clone(&self.handler);
         #[cfg(feature = "database")]
         let project = self.ui_projection();
+        #[cfg(feature = "database")]
+        let definition = Arc::clone(&self.action);
         let method = Method::write(move |context, input: Data| {
             let handler = Arc::clone(&handler);
             #[cfg(feature = "database")]
             let project = project.clone();
+            #[cfg(feature = "database")]
+            let definition = Arc::clone(&definition);
             async move {
                 let user = context.request().user::<A>().await?.or_abort(401)?;
+                #[cfg(feature = "database")]
+                ensure_approved(&definition)?;
                 #[cfg(feature = "database")]
                 Pending::invoke(&context, handler.invoke(&user, (), input), project).await?;
                 #[cfg(not(feature = "database"))]
@@ -150,12 +179,25 @@ impl<F, A: Authenticatable, Input: 'static, R: 'static> ActionHandle<F, ((A,), I
                 Ok(())
             }
         });
-        let action = self
+        #[cfg_attr(
+            not(feature = "database"),
+            expect(unused_mut, reason = "approvals need a database")
+        )]
+        let mut action = self
             .action
             .bind(method, owner.registration(Arc::clone(&self.action)));
         #[cfg(feature = "database")]
+        if let Some(required) = self.action.approval::<A, ()>()? {
+            let binding = ApprovalBinding::recordless(
+                Arc::clone(&self.action),
+                owner.approval_resource(),
+                required,
+            );
+            action = action.with_approvals(binding);
+        }
+        #[cfg(feature = "database")]
         if self.action.result_guard.is_some() {
-            return owner.bind_receipts(action, self.guard()?);
+            return owner.bind_receipts(action, self.guard()?, &self.action);
         }
         Ok(action)
     }
@@ -169,14 +211,25 @@ impl<F, A: 'static, M: Model, Input, R: 'static> ActionHandle<F, ((A, M), Input,
         access: &A,
         key: M::Key,
         identifier: Option<&str>,
+        data: Map<String, Value>,
         handler: impl AsyncFnOnce(M) -> laravel::Result<R>,
     ) -> laravel::Result<R> {
         self.require(resource)?;
+        let required = self.action.approval::<A, M>()?;
         let mut pending = None;
         let result = resource
             .with_action_record(access, key, &self.action, identifier, async |model| {
-                pending =
-                    self.pending_receipt::<(A, M)>(resource, access, M::META.key.get(&model))?;
+                if let Some(required) = required {
+                    required
+                        .direct_record(&self.action, resource, access, &model, &data)
+                        .await?;
+                }
+                pending = self.pending_receipt::<(A, M)>(
+                    resource,
+                    access,
+                    M::META.key.get(&model),
+                    None,
+                )?;
                 Pending::run(pending.as_ref(), handler(model)).await
             })
             .await;
@@ -205,7 +258,7 @@ where
         access: &A,
         key: M::Key,
     ) -> laravel::Result<R> {
-        self.run_record(resource, access, key, None, async |model| {
+        self.run_record(resource, access, key, None, Map::new(), async |model| {
             (self.handler)(access, model).await
         })
         .await
@@ -222,15 +275,20 @@ where
         key: M::Key,
         identifier: &str,
     ) -> laravel::Result<R> {
-        self.run_record(resource, access, key, Some(identifier), async |model| {
-            (self.handler)(access, model).await
-        })
+        self.run_record(
+            resource,
+            access,
+            key,
+            Some(identifier),
+            Map::new(),
+            async |model| (self.handler)(access, model).await,
+        )
         .await
     }
 }
 
 #[cfg(feature = "database")]
-impl<F, A: 'static, M: Model, I, R: 'static> ActionHandle<F, ((A, M), (I,), R)>
+impl<F, A: 'static, M: Model, I: 'static, R: 'static> ActionHandle<F, ((A, M), (I,), R)>
 where
     F: AsyncFn(&A, M, I) -> laravel::Result<R>,
 {
@@ -245,7 +303,13 @@ where
         key: M::Key,
         input: I,
     ) -> laravel::Result<R> {
-        self.run_record(resource, access, key, None, async |model| {
+        let data = self
+            .action
+            .approval::<A, M>()?
+            .map(|required| required.input(&input))
+            .transpose()?
+            .unwrap_or_default();
+        self.run_record(resource, access, key, None, data, async |model| {
             (self.handler)(access, model, input).await
         })
         .await
@@ -263,9 +327,20 @@ where
         input: I,
         identifier: &str,
     ) -> laravel::Result<R> {
-        self.run_record(resource, access, key, Some(identifier), async |model| {
-            (self.handler)(access, model, input).await
-        })
+        let data = self
+            .action
+            .approval::<A, M>()?
+            .map(|required| required.input(&input))
+            .transpose()?
+            .unwrap_or_default();
+        self.run_record(
+            resource,
+            access,
+            key,
+            Some(identifier),
+            data,
+            async |model| (self.handler)(access, model, input).await,
+        )
         .await
     }
 }
@@ -315,12 +390,14 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input: 'static, R: 'static>
     {
         self.require(resource.as_ref())?;
         let is_registered = resource.registration(Arc::clone(&self.action));
-        let receipts = self.bind_receipts(resource);
+        let receipts = self.bind_receipts(resource)?;
         let project = self.ui_projection();
         let handler = Arc::clone(&self.handler);
+        let definition = Arc::clone(&self.action);
         let method = Method::write(move |mut context, input: Data| {
             let handler = Arc::clone(&handler);
             let project = project.clone();
+            let definition = Arc::clone(&definition);
             async move {
                 let user = context.request().user::<A>().await?.or_abort(401)?;
                 // A hook's pending replacement must not retarget the checked handler.
@@ -333,6 +410,7 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input: 'static, R: 'static>
                 }
                 context.replacement = None;
                 let subject = context.subject::<M>()?.or_abort(404)?;
+                ensure_approved(&definition)?;
                 Pending::invoke(
                     &context,
                     handler.invoke(&user, ((*subject).clone(),), input),
@@ -343,15 +421,22 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input: 'static, R: 'static>
             }
         });
         let mut action = self.action.bind(method, is_registered);
-        action.suggestion = self
-            .action
-            .proposals
-            .as_ref()
-            .and_then(|proposals| proposals.suggestion(resource));
         let resource = Arc::clone(resource);
-        action.record = Some(RecordBinding::new(Arc::clone(&self.action), move |_| {
-            Ok(Arc::clone(&resource))
-        }));
+        if let Some(required) = self.action.approval::<A, M>()? {
+            super::reviewer::bind(&mut action, &self.action, &resource, &required);
+            let owner = Arc::clone(&resource);
+            let binding = ApprovalBinding::new(
+                Arc::clone(&self.action),
+                move |_| Ok(Arc::clone(&owner)),
+                required,
+            );
+            action = action.with_approvals(binding);
+        }
+        action.record = Some(RecordBinding::new(
+            Arc::clone(&self.action),
+            move |_| Ok(Arc::clone(&resource)),
+            None,
+        ));
         Ok(match receipts {
             Some(receipts) => action.with_receipts(receipts),
             None => action,
@@ -361,6 +446,10 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input: 'static, R: 'static>
 
 #[cfg(feature = "database")]
 impl RecordBinding {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the page write keeps its lock, approval and outcome handling together"
+    )]
     pub(super) fn new<M: Model, A: Authenticatable>(
         definition: Arc<Action>,
         resolve: impl Fn(&Context) -> laravel::Result<Arc<Resource<M, A>>>
@@ -368,6 +457,7 @@ impl RecordBinding {
         + Send
         + Sync
         + 'static,
+        authorized: Option<Prop<Access>>,
     ) -> Self {
         let source = resolve.clone();
         Self {
@@ -384,6 +474,7 @@ impl RecordBinding {
             wrap: Arc::new(move |method, validated| {
                 let resolve = resolve.clone();
                 let definition = Arc::clone(&definition);
+                let authorized = authorized.clone();
                 Method {
                     mode: method.mode,
                     validate_parent: method.validate_parent,
@@ -391,6 +482,7 @@ impl RecordBinding {
                         let resource = resolve(&context);
                         let definition = Arc::clone(&definition);
                         let method = method.clone();
+                        let authorized = authorized.clone();
                         Box::pin(async move {
                             let resource = resource?;
                             let user = context.request().user::<A>().await?.or_abort(401)?;
@@ -408,39 +500,101 @@ impl RecordBinding {
                             let identifier = mount
                                 .get("readIdentifier")
                                 .map(|value| value.as_str().unwrap_or_default().to_owned());
+                            let approval = definition.approval::<A, M>()?;
+                            let approval_id = mount
+                                .get("approvalId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let data = if validated {
+                                arguments.clone()
+                            } else {
+                                Map::new()
+                            };
                             let mut completed = false;
                             let receipt = context.receipt.clone();
-                            let result = resource
-                                .with_action_record(
-                                    &user,
-                                    key,
-                                    &definition,
-                                    identifier.as_deref(),
-                                    async |model| {
-                                        let result = method
-                                            .call(context.with_fresh_record(model), arguments)
-                                            .await;
-                                        // Feedback is a normal return. A halt or cancellation
-                                        // interrupts the lifecycle and rolls back the write.
-                                        match result {
-                                            Err(error)
-                                                if matches!(
-                                                    error.downcast_ref::<ActionStop>(),
-                                                    None | Some(
-                                                        ActionStop::Halt(_) | ActionStop::Cancel
+                            // A placement's mandatory policy refuses before the run starts.
+                            let policy = authorized.map(|authorized| (authorized, context.clone()));
+                            let run = async |model| {
+                                let result = method
+                                    .call(context.with_fresh_record(model), arguments)
+                                    .await;
+                                // Feedback is a normal return. A halt or cancellation
+                                // interrupts the lifecycle and rolls back the write.
+                                match result {
+                                    Err(error)
+                                        if matches!(
+                                            error.downcast_ref::<ActionStop>(),
+                                            None | Some(ActionStop::Halt(_) | ActionStop::Cancel)
+                                        ) =>
+                                    {
+                                        Err(error)
+                                    }
+                                    result => {
+                                        completed = true;
+                                        Ok(result)
+                                    }
+                                }
+                            };
+                            let result = match (approval, approval_id) {
+                                (Some(required), Some(id)) => {
+                                    let review = required.review(resource.as_ref());
+                                    let snapshot =
+                                        Snapshot::single(key.to_string(), data.clone(), identifier);
+                                    Box::pin(run_approved(
+                                        &definition,
+                                        &review,
+                                        &resource,
+                                        &user,
+                                        key,
+                                        &id,
+                                        snapshot,
+                                        async move |model| {
+                                            if let Some((authorized, context)) = policy {
+                                                let context =
+                                                    context.with_fresh_record(model.clone());
+                                                authorized.resolve(&context).await?.authorize()?;
+                                            }
+                                            Ok((data, ()))
+                                        },
+                                        async |model, ()| run(model).await,
+                                        page_outcome,
+                                    ))
+                                    .await
+                                }
+                                (Some(required), None) => {
+                                    resource
+                                        .with_action_record(
+                                            &user,
+                                            key,
+                                            &definition,
+                                            identifier.as_deref(),
+                                            async |model| {
+                                                required
+                                                    .direct_record(
+                                                        &definition,
+                                                        &resource,
+                                                        &user,
+                                                        &model,
+                                                        &data,
                                                     )
-                                                ) =>
-                                            {
-                                                Err(error)
-                                            }
-                                            result => {
-                                                completed = true;
-                                                Ok(result)
-                                            }
-                                        }
-                                    },
-                                )
-                                .await;
+                                                    .await?;
+                                                approved(&definition, run(model)).await
+                                            },
+                                        )
+                                        .await
+                                }
+                                (None, _) => {
+                                    resource
+                                        .with_action_record(
+                                            &user,
+                                            key,
+                                            &definition,
+                                            identifier.as_deref(),
+                                            run,
+                                        )
+                                        .await
+                                }
+                            };
                             match result {
                                 Err(error) if completed => {
                                     laravel::report(error);
@@ -537,8 +691,8 @@ where
         // Applying compares the locked record with the reviewed values instead.
         #[cfg(feature = "database")]
         assert!(
-            self.action.proposals.is_none() || !self.action.requires_read_identifier,
-            "an action with proposals can't require a read identifier"
+            self.action.review_fields().is_none() || !self.action.requires_read_identifier,
+            "reviewer-applied approvals can't require a read identifier"
         );
         Arc::clone(&self.action)
     }
@@ -615,10 +769,16 @@ impl<A, M: Model> HasActions<(A, M)> for Resource<M, A> {
 
 pub trait UserActionSource<A>: HasActions<(A,)> {
     #[cfg(feature = "database")]
-    fn bind_receipts(&self, _: Action, _: Guard<A, ()>) -> laravel::Result<Action> {
+    fn bind_receipts(&self, _: Action, _: Guard<A, ()>, _: &Action) -> laravel::Result<Action> {
         Err(laravel::Error::msg(
             "safe retries require a registered resource action",
         ))
+    }
+
+    // The resource that scopes a recordless approval, absent on a panel.
+    #[cfg(feature = "database")]
+    fn approval_resource(&self) -> Option<Arc<dyn Owner<A>>> {
+        None
     }
 
     fn registration(
@@ -638,13 +798,23 @@ impl<A, User, Tenant> UserActionSource<A> for Panel<User, Tenant> {
 
 #[cfg(feature = "database")]
 impl<A: Authenticatable, M: Model + Serialize> UserActionSource<A> for Arc<Resource<M, A>> {
-    fn bind_receipts(&self, action: Action, guard: Guard<A, ()>) -> laravel::Result<Action> {
+    fn bind_receipts(
+        &self,
+        action: Action,
+        guard: Guard<A, ()>,
+        definition: &Action,
+    ) -> laravel::Result<Action> {
         let receipts = BoundReceipts::new(
             Arc::clone(self),
             Target::Resource(guard),
             action.name().to_owned(),
+            definition.approval::<A, ()>()?.map(Guarded::Recordless),
         );
         Ok(action.with_receipts(receipts))
+    }
+
+    fn approval_resource(&self) -> Option<Arc<dyn Owner<A>>> {
+        Some(self.clone())
     }
 
     fn registration(

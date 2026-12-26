@@ -253,7 +253,7 @@ func (a resourceAPI) describeAction(ctx context.Context, prefix, name string, ac
 	required := []string{"input"}
 	if a.resource.hasReadIdentifier() {
 		properties["readIdentifier"] = map[string]any{"type": "string"}
-		if template.requiresReadIdentifier {
+		if template.requiresReadIdentifier && template.approval == nil {
 			required = append(required, "readIdentifier")
 		}
 	}
@@ -261,14 +261,24 @@ func (a resourceAPI) describeAction(ctx context.Context, prefix, name string, ac
 		properties["requestId"] = openAPIRequestID()
 		required = append(required, "requestId")
 	}
+	if template.approval != nil {
+		properties["approvalId"] = map[string]any{"type": "string", "format": "uuid"}
+		if template.approval.authorizeDirectRun.call == nil {
+			required = append(required, "approvalId")
+		}
+	}
 	path := actionPath(prefix+"/"+slug, name)
 	parameters, err := openAPIParameters(ctx, path, slug, nil, nil, nil)
 	if err != nil {
 		return err
 	}
+	meta := map[string]any{"type": "object", "required": required, "additionalProperties": false, "properties": properties}
+	if template.requiresReadIdentifier && template.approval != nil && template.approval.authorizeDirectRun.call != nil {
+		meta["anyOf"] = []map[string]any{{"required": []string{"approvalId"}}, {"required": []string{"readIdentifier"}}}
+	}
 	request := map[string]any{
 		"type": "object", "required": []string{"meta"}, "additionalProperties": false,
-		"properties": map[string]any{"meta": map[string]any{"type": "object", "required": required, "additionalProperties": false, "properties": properties}},
+		"properties": map[string]any{"meta": meta},
 	}
 	paths[path] = map[string]any{"post": map[string]any{
 		"operationId": a.panel.id + "." + slug + ".actions." + name,

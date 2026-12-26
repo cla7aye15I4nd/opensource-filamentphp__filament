@@ -423,7 +423,9 @@ Add `RequiresReadIdentifier(true)` before `Handler()` to require an identifier f
 
 For a [direct call](../actions/overview#running-an-action-without-a-page), pass the identifier from `orders.Find(ctx, id)` to `refund.RunWithReadIdentifier(ctx, orders, id, input, record.ReadIdentifier)` in the same scope.
 
-When an identifier is required or supplied, Filament locks the scoped record and checks the identifier inside the write transaction. A missing required identifier or a string that no longer matches returns `409`. A non-string returns `400`. Read the record again and review the change before submitting a new request.
+When an identifier is required or supplied, Filament locks the scoped record and checks the identifier inside the write transaction. An [approved request](#running-an-approved-action) can supply the identifier for you.
+
+A missing required identifier or a string that no longer matches returns `409`. A non-string returns `400`. Read the record again and review the change before submitting a new request.
 
 ### Retrying an action safely
 
@@ -440,7 +442,9 @@ For a [retryable action](../actions/overview#retrying-an-action-safely), generat
 
 Use 1–255 letters (`A–Z`, `a–z`), digits, dots, underscores, colons or hyphens. The IDs `.` and `..` aren't allowed. A missing or invalid ID, or an ID sent to an ordinary action, returns `400`.
 
-Check the result with `GET /api/staff/orders/actions/refund/results/refund-2026-84` in the same panel and tenant as the original caller. To retry the `POST`, keep the same target, input and original read identifier. Changing any of them for a claimed ID returns `409`.
+Check the result with `GET /api/staff/orders/actions/refund/results/refund-2026-84` as the same user in the same panel and tenant. Filament checks `AuthorizeResultUsing()` and separately rechecks any approval requirement.
+
+Repeating the same `POST` returns the receipt without running the handler again. Reuse the original `meta.requestId` and any `meta.approvalId` and `meta.readIdentifier` you sent. Changing the record, input or read identifier with the same request ID returns `409`.
 
 The first response, retries and result reads use the same receipt. For synchronous handlers, `ResultUsing()` may set the outcome, but only `ResultDataUsing()` supplies `meta.result`. For queued work, the worker supplies the values when it records the outcome.
 
@@ -467,6 +471,36 @@ In `ResultUsing()`, use `ctx.Failure()` if nothing completed, `ctx.PartialSucces
 ```
 
 If the response is lost, unreadable or reports `unknown`, check the result before continuing. Never automatically repeat an uncertain write. A later `404` doesn't tell you whether the first attempt succeeded.
+
+### Running an approved action
+
+For an action that [requires approval](../actions/approvals#running-an-approved-action), send the approved request's ID as `meta.approvalId`, with the same input the reviewer approved:
+
+```json
+{
+    "meta": {
+        "approvalId": "9b2f6c1e-4d3a-4f7b-8e21-5c0d9a7b3f64",
+        "input": { "amount": 2500, "reason": "Damaged item" }
+    }
+}
+```
+
+You may omit `meta.approvalId` if `AuthorizeDirectRunUsing()` permits a direct run. Supplying an ID always requires a valid approval.
+
+If the approval already covers a read identifier, you can omit `meta.readIdentifier`. If you supply one, it must match the approved identifier.
+
+A missing required approval, a pending, rejected or replaced approval, or a different record or input returns `409` before the handler starts. Reusing an approval for a new execution also returns `409`. The response reports `rejected`, with the reason in `detail`:
+
+```json
+{
+    "meta": { "outcome": "rejected" },
+    "errors": [{ "status": "409", "detail": "This request is awaiting approval." }]
+}
+```
+
+Only the original requester may use an approval, and only in the originating panel, even when [sharing approvals across panels](../actions/approvals#sharing-approvals-across-panels). Other users receive `403`.
+
+The API doesn't create requests. [Request approval](../actions/approvals#requesting-approval) with `RequestApproval()` or the action's modal in the same panel and tenant.
 
 ## Checking background work
 

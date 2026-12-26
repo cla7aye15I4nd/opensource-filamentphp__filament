@@ -125,6 +125,44 @@ func (a *ActionBase[Self]) execute(ctx *Context, arguments map[string]any) (any,
 
 	identifier, supplied := ctx.mount["readIdentifier"]
 	check := a.recordBinding != nil && (a.recordBinding.required || supplied)
+	approvalID, approving := ctx.mount["approvalId"]
+	if a.approval != nil && a.approvals == nil {
+		return nil, errors.New("filament: RequiresApproval needs a handler registered on a resource or panel")
+	}
+	if approving && a.approvals == nil {
+		return nil, errApprovalNotRequired()
+	}
+	var approved *approvedRun
+	if a.approvals != nil {
+		if id, ok := approvalID.(string); approving && (!ok || id == "") {
+			return nil, web.Errorf(http.StatusUnprocessableEntity, "Invalid approval ID.")
+		}
+		if !approving && a.approval.authorizeDirectRun.call != nil {
+			prepared, err := a.approvals.prepare.call(ctx, arguments)
+			if err == nil {
+				approved = prepared.(*approvedRun)
+			} else if _, denied := errors.AsType[*auth.Denial](err); !denied {
+				return nil, err
+			}
+		}
+		if !approving && approved == nil {
+			if _, err := a.approvals.request.call(ctx, arguments); err != nil {
+				return nil, err
+			}
+			if err := NewNotification().ID("filament:approval-requested").Title("Approval requested").Success().Send(ctx.Request()); err != nil {
+				return nil, err
+			}
+			// The action hasn't run, so close the modal without its success feedback or redirect.
+			return actionOutcome{outcome: "cancel"}, nil
+		}
+		if !a.retryable && approved == nil {
+			prepared, err := a.approvals.prepare.call(ctx, arguments)
+			if err != nil {
+				return nil, err
+			}
+			approved = prepared.(*approvedRun)
+		}
+	}
 	var attempt *actionAttempt
 	if a.retryable {
 		if a.receipts == nil {
@@ -135,8 +173,15 @@ func (a *ActionBase[Self]) execute(ctx *Context, arguments map[string]any) (any,
 			return nil, err
 		}
 		attempt = prepared.(*actionAttempt)
+		approved = attempt.approved
 		switch attempt.previous.Outcome {
 		case "":
+			// A used or reserved round refuses the attempt before anything runs.
+			if approved != nil {
+				if err := approved.reserve(ctx); err != nil {
+					return nil, errors.Join(err, attempt.finish(ctx, "failure"))
+				}
+			}
 			// From this point even a panic may follow an external effect.
 			markActionUncertain(ctx)
 		case "success":
@@ -175,6 +220,13 @@ func (a *ActionBase[Self]) execute(ctx *Context, arguments map[string]any) (any,
 				stoppedBeforeHandler = false
 
 				return nil, attempt.invoke(ctx.Context)
+			}
+		} else if approved != nil {
+			var err error
+			handler, err = a.approvals.checked(&here, approved)
+			if err != nil {
+				stale = rejectedStaleRecord(err)
+				return nil, err
 			}
 		} else if a.resourceAction != nil {
 			var read *string
@@ -224,10 +276,28 @@ func (a *ActionBase[Self]) execute(ctx *Context, arguments map[string]any) (any,
 
 	var result any
 	var err error
-	if a.transaction || check || a.requiresRecordLock {
+	if approved != nil && attempt == nil {
+		if err := approved.reserve(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if a.transaction || check || a.requiresRecordLock || approved != nil {
 		result, err = runActionTransaction(ctx, run)
 	} else {
 		result, err = run(ctx.Context)
+	}
+	if approved != nil {
+		feedback, _ := result.(actionOutcome)
+		if settled := approved.finish(ctx, feedback.outcome, err); settled != nil {
+			err = errors.Join(err, settled)
+		}
+		// Nothing ran when the round refused the attempt, so the request ID can't have an effect.
+		if attempt != nil && !approved.started && err != nil {
+			request, _ := memoOf(ctx).method.innermost()
+			request.terminal = nil
+
+			return nil, errors.Join(err, attempt.finish(ctx, "failure"))
+		}
 	}
 	if rejectedStaleRecord(err) && (attempt == nil || stale) {
 		if attempt != nil {

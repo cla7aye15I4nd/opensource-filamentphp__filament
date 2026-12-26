@@ -1221,6 +1221,59 @@ export interface TimelineProps {
     disabled?: boolean
 }
 
+/**
+ * An approval request's `data` in a `Timeline` source of type `approvals`.
+ * The `filament:approval-requested` notification refreshes this source after submission.
+ */
+export interface ApprovalTimelineEntryData {
+    /** The label of the action that needs approval. */
+    action: string
+    /** `null` when the requester no longer exists. */
+    requester: string | null
+    status: 'pending' | 'approved' | 'rejected' | 'changesRequested'
+    /** A newer request replaced this one, which keeps its decision but no longer authorizes the action. */
+    superseded: boolean
+    /** Only the inputs this viewer may read. Empty when the reviewer applies changes. */
+    input: { name: string; label: string; value: FormValue }[]
+    /** Present when the reviewer applies changes, even if no fields are visible. */
+    fields?: {
+        name: string
+        label: string
+        original: FormValue
+        suggested: FormValue
+        /** The value the reviewer applied. A `null` value means the field was cleared. */
+        reviewed?: FormValue
+        current: FormValue
+    }[]
+    /** Changes to fields the viewer can't read. */
+    hiddenFields?: number
+    /** `null` before a decision, or when the reviewer no longer exists. */
+    reviewer: string | null
+    decidedAt: string | null
+    explanation: string | null
+    /** How the approved run ended, or `null` before it runs. */
+    outcome:
+        | 'unknown'
+        | 'accepted'
+        | 'success'
+        | 'partialSuccess'
+        | 'failure'
+        | 'halt'
+        | 'cancel'
+        | null
+    /** Reject or request changes, or approve if the requester runs the action. */
+    canDecide: boolean
+    /** Open the `applyApproval` surface to approve and apply changes. */
+    canApply?: boolean
+    /** Run the approved request with the source's `run` method, after confirmation. */
+    canRun: boolean
+    /** The action's confirmation, when the requester can run it. */
+    confirmation?: Pick<
+        ModalProps,
+        'heading' | 'description' | 'submitActionLabel' | 'cancelActionLabel'
+    > & { color?: string | null }
+}
+
 /** The `props` that every field sends, whatever its type. */
 /** A hint beside a field's or entry's label, sent only when set. Its actions render in the `hintActions` slot. */
 export interface HintProps {
@@ -1669,25 +1722,6 @@ export interface RepeaterItemProps extends CollectionItemProps {
     cloneable?: boolean
     /** The item's label from `itemLabel()`, or null when it has none. */
     label?: string | null
-}
-
-/** A stored suggestion after checking which fields the viewer can read. */
-export type ProposalEntry = {
-    proposer: string | null
-    status: 'open' | 'applied' | 'dismissed'
-    /** Each suggested change, with the value the proposer saw and the saved value now. */
-    fields: {
-        name: string
-        label: string
-        original: FormValue
-        suggested: FormValue
-        current: FormValue
-    }[]
-    /** Changes to fields the viewer can't read. */
-    hiddenFields: number
-    decidedBy?: string | null
-    canApply: boolean
-    canDismiss: boolean
 }
 
 /** Settings and viewer state for a discussion, including one with no messages. */

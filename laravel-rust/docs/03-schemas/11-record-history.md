@@ -115,7 +115,9 @@ async fn import_project(project: &mut Project, buyer: &User, batch: String, name
 
 Use `Actor::agent("catalogue-assistant")` for an agent or `Actor::user(user)` for a person. User identities include the Rust type, authentication ID and `web` guard. For another guard, use `requested_by_guard("buyers")` before or after `requested_by()`, or `Actor::user(user).guard("buyers")`.
 
-A panel form save records the panel's signed-in user as the actor, with the source `panel`, unless it runs inside your own `Change`. Writes in `after_save()` and other work after the commit aren't part of it. Filament never assumes the signed-in user did any other write. Start a new change in a separately spawned task or job, reusing the group ID for writes from the same import. Everyone who can see any change in an entry can see its source, group, reason and attribution, so keep restricted values out of that information.
+A panel form save records the panel's signed-in user as the actor, with the source `panel`, unless it runs inside your own `Change`. An [approved action](../actions/approvals#running-an-approved-action) records its requester as the actor, with the source `approval` and the approval request ID as the group. When a [reviewer applies changes](../actions/approvals#letting-the-reviewer-apply-changes), Filament records the reviewer as the actor and the requester separately.
+
+Writes in `after_save()` and other work after the commit aren't part of it. Filament never assumes the signed-in user did any other write. Start a new change in a separately spawned task or job, reusing the group ID for writes from the same import. Everyone who can see any change in an entry can see its source, group, reason and attribution, so keep restricted values out of that information.
 
 ## Reporting writes that bypass model events
 

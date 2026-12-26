@@ -355,6 +355,8 @@ actions.NewAction("leaveEditor").
 
 You may pass a condition to skip a simple confirmation. A modal with content or a form still opens. See [customizing a modal](modals#customizing-a-modal) to change the heading or buttons.
 
+To require someone else's decision before an action runs, see [approvals](approvals). Approval never replaces confirmation.
+
 ## Collecting input before running an action
 
 Use `Schema()` on a writing action to collect input in a modal. Filament creates the form and passes the validated data to the handler.
@@ -661,7 +663,7 @@ Stopping leaves earlier commits intact. A database rollback can't undo external 
 
 If you lose the response to a refund, you can check its original result without issuing another refund. Add `filament.ActionReceiptsMigration()` to your application's `[]db.Migration` and run your migrations before enabling retries.
 
-Use `Retryable(true)` on a resource action. Registration fails without `AuthorizeResultUsing()`, which must check current permissions and any required approval without side effects:
+Use `Retryable(true)` on a resource action. Registration requires `AuthorizeResultUsing()` to check permission to read the result without side effects. Filament separately rechecks any [approval requirement](approvals) on each attempt and result lookup:
 
 ```go
 import (

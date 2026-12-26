@@ -331,6 +331,11 @@ fn entry_time() -> laravel::Result<(Ulid, String)> {
     Ok((id.into(), format!("{timestamp:.6}")))
 }
 
+/// The hashed shared identity of a record, as history stores its subject.
+pub(crate) fn subject<M: Model>(record: &M) -> laravel::Result<String> {
+    identity(&models::connection(record)?, record)
+}
+
 fn identity<M: Model>(connection: &Connection, record: &M) -> laravel::Result<String> {
     let subject = record_identity(connection, record)?
         .ok_or_else(|| laravel::Error::msg("history requires a primary key"))?;

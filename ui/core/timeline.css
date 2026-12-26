@@ -5,6 +5,11 @@
         @apply text-fi-muted m-0;
     }
 
+    /* A source may render a composer in place of the empty message. */
+    & > .fi-sc-timeline-empty:not(:first-child) {
+        @apply hidden;
+    }
+
     & > button {
         @apply justify-self-start;
     }

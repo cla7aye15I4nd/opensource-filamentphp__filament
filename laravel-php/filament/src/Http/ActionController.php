@@ -5,6 +5,7 @@ namespace Filament\Http;
 use Filament\Actions\Action;
 use Filament\Actions\ActionReceipt;
 use Filament\Actions\ActionReceipts;
+use Filament\Actions\ApprovalConflict;
 use Filament\Actions\StaleRecord;
 use Filament\Context;
 use Filament\Panel;
@@ -13,6 +14,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use stdClass;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
@@ -50,8 +52,18 @@ class ActionController
 
         $meta = $document->meta;
 
-        if (! (($meta->input ?? null) instanceof stdClass) || array_diff_key((array) $meta, ['input' => true, 'readIdentifier' => true, 'requestId' => true]) !== []) {
+        if (! (($meta->input ?? null) instanceof stdClass) || array_diff_key((array) $meta, ['input' => true, 'readIdentifier' => true, 'requestId' => true, 'approvalId' => true]) !== []) {
             abort(400);
+        }
+
+        $approvalId = null;
+
+        if (property_exists($meta, 'approvalId')) {
+            $approvalId = $meta->approvalId;
+
+            if (! is_string($approvalId) || ! Str::isUuid($approvalId) || $action->getApproval() === null) {
+                abort(400);
+            }
         }
 
         $requestId = null;
@@ -85,9 +97,10 @@ class ActionController
         }
 
         $context = app(Context::class, ['request' => $request]);
+        $started = false;
 
         try {
-            $result = $action->runForApi($context, $recordKey, $input, $identifier, $requestId);
+            $result = $action->runForApi($context, $recordKey, $input, $identifier, $requestId, $approvalId, $started);
         } catch (StaleRecord $exception) {
             return $this->response(['meta' => ['outcome' => 'rejected'], 'errors' => [['status' => '409', 'code' => 'stale', 'detail' => $exception->getMessage()]]], 409);
         } catch (ValidationException $exception) {
@@ -113,6 +126,10 @@ class ActionController
         } catch (AuthorizationException | ModelNotFoundException $exception) {
             throw $exception;
         } catch (Throwable $exception) {
+            if (! $started && $exception instanceof ApprovalConflict) {
+                return $this->response(['meta' => ['outcome' => 'rejected'], 'errors' => [['status' => '409', 'detail' => $exception->getMessage()]]], 409);
+            }
+
             if ($exception instanceof HttpExceptionInterface && $exception->getStatusCode() >= 400 && $exception->getStatusCode() < 500) {
                 throw $exception;
             }
@@ -130,7 +147,7 @@ class ActionController
 
         // Even a validation exception from a result mapper may follow a committed write.
         try {
-            return $this->response(['meta' => $action->apiResult($context, $result)]);
+            return $this->response(['meta' => $action->apiResult($context, $result, $approvalId)]);
         } catch (Throwable $exception) {
             return $this->unknown($exception);
         }

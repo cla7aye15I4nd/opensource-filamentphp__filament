@@ -103,6 +103,8 @@ pub struct Form {
     pub(crate) max_items_for_processing: Limit,
     pub(crate) fill_using: Option<FillUsingFn>,
     submit_using: Option<SubmitUsingFn>,
+    // An action can own the write after its modal form resolves edit conflicts.
+    pub(crate) submits_to_action: bool,
     subject: Option<Subject>,
     subject_key: Option<Arc<Prop<String>>>,
     realtime: Option<Arc<Prop<bool>>>,
@@ -143,6 +145,7 @@ impl Form {
             max_items_for_processing: Limit::from(DEFAULT_FORM_MAX_ITEMS_FOR_PROCESSING),
             fill_using: None,
             submit_using: None,
+            submits_to_action: false,
             subject: None,
             subject_key: None,
             realtime: None,
@@ -405,7 +408,7 @@ impl Form {
                     .as_ref()
                     .is_none_or(|key| key.value().is_some_and(|key| key.trim().is_empty()))
                 || self.fill_using.is_none()
-                || self.submit_using.is_none())
+                || (self.submit_using.is_none() && !self.submits_to_action))
         {
             return Err(laravel::Error::msg(
                 "protect_against_conflicts() requires model persistence or a subject() resolver, a nonblank subject_key(), fill_using() and submit_using() without submit_directly()",

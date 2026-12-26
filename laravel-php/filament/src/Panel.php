@@ -228,6 +228,12 @@ class Panel
         return $this;
     }
 
+    /** @internal */
+    final public function hasRegisteredResource(Resource $resource): bool
+    {
+        return ($this->resources[$resource->getSlug()] ?? null) === $resource;
+    }
+
     /**
      * @template TResource of Resources\Resource
      *

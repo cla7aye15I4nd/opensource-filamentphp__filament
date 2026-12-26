@@ -105,11 +105,15 @@ func staffPanel(rateLimit int, renameAPI bool) *filament.Panel {
 					Required(func(ctx *filament.Context) (bool, error) { return ctx.String("name") == "x", nil }),
 			}).
 			RequiresReadIdentifier(true).
+			RequiresApproval(actions.NewApproval().SharedAcrossPanels([]string{"staff", "app", "staff"})).
 			RateLimit(rate.PerMinute(rateLimit)).
 			API(renameAPI).
 			Handler(renameInspectedProject),
 		actions.NewAction("archive").
 			Retryable(true).
+			RequiresApproval(actions.NewApproval().AuthorizeDirectRunUsing(func(context.Context, *project, filament.ApprovalTarget) error {
+				panic("inspection must not run the direct-run check")
+			})).
 			API(true).
 			RecordHandler(func(ctx context.Context, record *project) (bool, error) { return true, model.Delete(ctx, record) }).
 			AuthorizeResultUsing(func(context.Context, *project, filament.ActionRequest[struct{}]) error { return nil }),

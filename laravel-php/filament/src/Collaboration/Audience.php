@@ -60,12 +60,18 @@ class Audience
             return null;
         }
 
+        return [...self::modelIdentity($record), (string) $id];
+    }
+
+    /** @return list<string | null> */
+    public static function modelIdentity(Model $record): array
+    {
         $connection = $record->getConnection();
 
         // The logical database survives moving servers, so hosts, ports and credentials stay out.
         $schema = $connection->getConfig('search_path');
 
-        return ['model', $record->getMorphClass(), $connection->getName(), $connection->getDatabaseName(), is_string($schema) ? $schema : null, $connection->getTablePrefix(), $record->getTable(), (string) $id];
+        return ['model', $record->getMorphClass(), $connection->getName(), $connection->getDatabaseName(), is_string($schema) ? $schema : null, $connection->getTablePrefix(), $record->getTable()];
     }
 
     public static function identity(Authenticatable $participant): string

@@ -109,6 +109,13 @@ abstract class ResourceAction extends Action
         return $this->resourceAuthorizationResponse($resource, $record)->allowed() && parent::isAuthorized($context);
     }
 
+    protected function authorizeRun(?Model $record): void
+    {
+        $resource = $this->resource();
+        $resource->authorizeViewAny();
+        $this->resourceAuthorizationResponse($resource, $record)->authorize();
+    }
+
     protected function invokeHandler(int | string | null $key, mixed $data, ?Context $context, ?ActionReceipt $receipt = null, bool &$started = false): mixed
     {
         $user = Context::currentUser() ?? throw new AuthenticationException;
@@ -119,8 +126,7 @@ abstract class ResourceAction extends Action
             throw new LogicException("Invalid target for action [{$this->key}].");
         }
 
-        $resource->authorizeViewAny();
-        $this->resourceAuthorizationResponse($resource, $record)->authorize();
+        $this->authorizeRun($record);
 
         $isPage = $context !== null;
         $context ??= app(Context::class, ['request' => request()]);

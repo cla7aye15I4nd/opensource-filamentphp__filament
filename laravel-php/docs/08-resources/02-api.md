@@ -293,7 +293,9 @@ Copy `data.meta.readIdentifier` from the record response into `meta.readIdentifi
 
 Add `->requiresReadIdentifier()` to the refund action before registration to require an identifier for every caller. The button then sends it automatically. Pass `false` before registration to make it optional again.
 
-When an identifier is required or supplied, Filament locks the scoped record and checks the identifier inside the write transaction. A missing required identifier or a string that no longer matches returns `409`. A non-string returns `400`. Read the record again and review the change before submitting a new request.
+When an identifier is required or supplied, Filament locks the scoped record and checks the identifier inside the write transaction. An [approved request](#running-an-approved-action) can supply the identifier for you.
+
+A missing required identifier or a string that no longer matches returns `409`. A non-string returns `400`. Read the record again and review the change before submitting a new request.
 
 ### Handling the outcome
 
@@ -313,6 +315,36 @@ In `resultUsing()`, use `failure()` if nothing completed, `partialSuccess()` if 
 
 If the response is lost, unreadable or reports `unknown`, check the result before continuing. Never automatically repeat an uncertain write. A later `404` doesn't tell you whether the first attempt succeeded.
 
+### Running an approved action
+
+For an action that [requires approval](../actions/approvals#running-an-approved-action), send the approved request's ID as `meta.approvalId`, with the same input the reviewer approved:
+
+```json
+{
+    "meta": {
+        "approvalId": "9b2f6c1e-4d3a-4f7b-8e21-5c0d9a7b3f64",
+        "input": { "amount": 2500, "reason": "Damaged item" }
+    }
+}
+```
+
+If the caller may skip approval, omit `meta.approvalId` and send `meta.readIdentifier` if required. Reviewer-applied edits are approved and applied together in the timeline.
+
+If the approval already covers a read identifier, you can omit `meta.readIdentifier`. If you supply one, it must match the approved identifier.
+
+A missing required approval, a pending, rejected or replaced approval, or a different record or input returns `409` before the handler starts. Reusing an approval for a new execution also returns `409`. The response reports `rejected`, with the reason in `detail`:
+
+```json
+{
+    "meta": { "outcome": "rejected" },
+    "errors": [{ "status": "409", "detail": "This request is awaiting approval." }]
+}
+```
+
+Only the original requester may use an approval, and only in the originating panel, even when [sharing approvals across panels](../actions/approvals#sharing-approvals-across-panels). Other users receive `403`.
+
+The API doesn't create requests. [Request approval](../actions/approvals#requesting-approval) with `requestApproval()` or the action's modal in the same panel and tenant, using the same authentication guard as the API.
+
 ### Checking a retryable action
 
 For a [retryable action](../actions/overview#retrying-an-action-safely), generate a unique `meta.requestId` before the first POST. Omit it for ordinary actions. For example, send this to `POST /api/staff/orders/42/actions/refund`:
@@ -326,9 +358,9 @@ For a [retryable action](../actions/overview#retrying-an-action-safely), generat
 }
 ```
 
-If you lose the response, call `GET /api/staff/orders/actions/refund/results/refund-2026-84` as the same user in the same tenant. Filament checks the current permissions and approval through `authorizeResultUsing()`. A `200` with `meta.outcome` set to `unknown` means you should check again later.
+If you lose the response, call `GET /api/staff/orders/actions/refund/results/refund-2026-84` as the same user in the same panel and tenant. Filament checks `authorizeResultUsing()` and separately rechecks any approval requirement. A `200` with `meta.outcome` set to `unknown` means you should check again later.
 
-Repeating the same POST returns the receipt without running the handler again. Include the original `meta.readIdentifier` if you sent one. Filament checks freshness only for a new write. Changing the record, input or read identifier with the same request ID returns `409`.
+Repeating the same POST returns the receipt without running the handler again. Reuse the original `meta.requestId` and any `meta.approvalId` and `meta.readIdentifier` you sent. Filament checks freshness only for a new write. Changing the record, input or read identifier with the same request ID returns `409`.
 
 For synchronous retryable actions, both responses use `resultDataUsing()` for `meta.result`, restricted to attributes still readable through the API. `resultUsing()` can set the outcome, but its message and return value aren't saved. A stale read or invalid input rejected before the handler starts leaves a `failure` receipt. An exception once the handler starts leaves the outcome `unknown`, even if the database transaction rolls back.
 

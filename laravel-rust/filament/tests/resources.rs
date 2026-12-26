@@ -4,6 +4,8 @@
 mod accepted;
 #[path = "resources/api.rs"]
 mod api;
+#[path = "resources/approvals.rs"]
+mod approvals;
 #[path = "resources/bulk.rs"]
 mod bulk;
 mod common;
@@ -215,6 +217,7 @@ async fn seed() -> laravel::Result<Value> {
 #[derive(Default, auth::Authenticatable)]
 struct User {
     id: i64,
+    name: String,
     email: String,
     organization_id: i64,
     editor: bool,

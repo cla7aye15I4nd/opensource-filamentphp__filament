@@ -54,6 +54,7 @@ type ResourceReader interface {
 	registeredActions() actionRegistry
 	paginate(ctx context.Context, read listRead, options ...ListOptions) (*pagination.Paginator[Record], *resolvedList, error)
 	resourceSlug() string
+	resourceModel() reflect.Type
 	resourcePages() ([]*Page, error)
 	registerPanel(*Panel)
 	verifiedTenant(context.Context) (*identifiedTenant, error)
@@ -606,6 +607,8 @@ func (r *Resource[T]) checkFilters(at location) []error {
 }
 
 func (r *Resource[T]) resourceSlug() string { return r.slug }
+
+func (r *Resource[T]) resourceModel() reflect.Type { return reflect.TypeFor[T]() }
 
 func (r *Resource[T]) resourcePanels() []*Panel { return r.panels }
 

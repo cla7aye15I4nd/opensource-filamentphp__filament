@@ -136,11 +136,18 @@ func ReportChange[T any](ctx context.Context, record *T, before, after db.Values
 	case Change:
 		change = current
 	case store.Requested:
-		change = Change{source: current.Source, requester: actor(current.RequestedBy), actor: actor(current.PerformedBy)}
+		change = Change{source: "approval", group: &current.Group, actor: actor(current.PerformedBy)}
+		if change.actor != nil && current.RequesterID != "" {
+			change.requester = new(*change.actor)
+			change.requester.Name = current.RequesterID
+		}
 	default:
 		change.source = "model"
 		if user, panel := store.PanelUser(ctx); panel {
 			change.source = "panel"
+			change.actor = actor(user)
+		} else if user, group, approved := store.Approval(ctx); approved {
+			change.source, change.group = "approval", &group
 			change.actor = actor(user)
 		}
 	}

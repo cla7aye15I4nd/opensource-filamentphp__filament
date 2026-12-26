@@ -249,7 +249,7 @@ fn action_request(action: &Action, description: &Description, has_read_identifie
     let mut required = vec!["input"];
     if has_read_identifier {
         properties["readIdentifier"] = json!({"type": "string"});
-        if action.requires_read_identifier {
+        if action.requires_read_identifier && action.approval.is_none() {
             required.push("readIdentifier");
         }
     }
@@ -257,12 +257,22 @@ fn action_request(action: &Action, description: &Description, has_read_identifie
         properties["requestId"] = request_id();
         required.push("requestId");
     }
+    if let Some(approval) = &action.approval {
+        properties["approvalId"] = json!({"type": "string", "format": "uuid"});
+        if !approval.direct {
+            required.push("approvalId");
+        }
+    }
+    let mut meta = json!({
+        "type": "object", "required": required, "additionalProperties": false,
+        "properties": properties,
+    });
+    if action.requires_read_identifier && action.approval.as_ref().is_some_and(|rule| rule.direct) {
+        meta["anyOf"] = json!([{"required": ["approvalId"]}, {"required": ["readIdentifier"]}]);
+    }
     json!({
         "type": "object", "required": ["meta"], "additionalProperties": false,
-        "properties": {"meta": {
-            "type": "object", "required": required, "additionalProperties": false,
-            "properties": properties,
-        }},
+        "properties": {"meta": meta},
     })
 }
 

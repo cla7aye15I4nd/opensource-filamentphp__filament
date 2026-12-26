@@ -13,7 +13,7 @@ func TestProductCorrectionsApplyADecimalPriceAndWholeStock(t *testing.T) {
 	const page = "/admin/products"
 	client := tests.New(t)
 	client.Seed("admin")
-	client.Post("/admin/login", url.Values{"email": {"admin@example.com"}, "password": {"password"}}).AssertAuthenticated()
+	client.Post("/admin/login", url.Values{"email": {"colleague@example.com"}, "password": {"password"}}).AssertAuthenticated()
 
 	correct := func(component, surface, form string, mount, state map[string]any) {
 		t.Helper()
@@ -45,12 +45,14 @@ func TestProductCorrectionsApplyADecimalPriceAndWholeStock(t *testing.T) {
 		}).AssertOK().AssertJSONMissingPath("result.errors")
 	}
 
-	correct("product.correctSuggestion", "modal", "suggestion", map[string]any{}, map[string]any{"price": 0.01, "stock": 0})
+	correct("product.correct", "modal", "form", map[string]any{}, map[string]any{"price": 0.01, "stock": 0})
 	client.AssertDatabaseHas("products", db.Values{"name": "Oak desk lamp", "price": 89, "stock": 24})
+	client.Post("/admin/logout", nil).AssertGuest()
+	client.Post("/admin/login", url.Values{"email": {"admin@example.com"}, "password": {"password"}}).AssertAuthenticated()
 	timeline := client.Get(page).AssertOK()
 	const source = "page.schema.0.schema.3.props.sources.0."
-	correct("product.timeline", "applyProposal", "proposal", map[string]any{
-		"scope": timeline.Prop[string](source + "props.scope"), "proposal": timeline.Prop[string](source + "entries.0.id"),
+	correct("product.timeline", "applyApproval", "approval", map[string]any{
+		"id": timeline.Prop[string](source + "entries.0.id"),
 	}, nil)
 	client.AssertDatabaseHas("products", db.Values{"name": "Oak desk lamp", "price": 0.01, "stock": 0})
 }

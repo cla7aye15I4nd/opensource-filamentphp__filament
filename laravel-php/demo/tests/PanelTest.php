@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\User;
 use Filament\Page;
 use Filament\Panel;
 use Illuminate\Support\Facades\Vite;
@@ -169,13 +170,12 @@ it('applies a product correction with a decimal price and zero stock', function 
         ])->assertOk()->assertJsonMissingPath('result.errors');
     };
 
-    $correct('product.correctSuggestion', 'modal', 'suggestion', [], ['price' => 0.01, 'stock' => 0]);
+    $this->actingAs(User::where('email', 'colleague@example.com')->sole());
+    $correct('product.correct', 'modal', 'form', [], ['price' => 0.01, 'stock' => 0]);
     $this->assertDatabaseHas('products', ['name' => 'Oak desk lamp', 'price' => 89, 'stock' => 24]);
 
+    $this->actingAs(User::where('email', 'admin@example.com')->sole());
     $source = data_get($this->get('/admin/products')->assertOk()->viewData('page'), 'props.page.schema.0.schema.3.props.sources.0');
-    $correct('product.timeline', 'applyProposal', 'proposal', [
-        'scope' => $source['props']->scope,
-        'proposal' => $source['entries'][0]['id'],
-    ]);
+    $correct('product.timeline', 'applyApproval', 'approval', ['id' => $source['entries'][0]['id']]);
     $this->assertDatabaseHas('products', ['name' => 'Oak desk lamp', 'price' => 0.01, 'stock' => 0]);
 });

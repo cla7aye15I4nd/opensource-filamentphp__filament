@@ -1,6 +1,7 @@
 package filament
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -42,6 +43,15 @@ func (a resourceAPI) run(action registeredAction) web.Handler {
 			return web.Abort(http.StatusBadRequest)
 		}
 		delete(meta, "requestId")
+		approvalID := ""
+		if value, present := meta["approvalId"]; present {
+			text, ok := value.(string)
+			if !ok || !approvalIDPattern.MatchString(text) || action.template.approval == nil {
+				return web.Abort(http.StatusBadRequest)
+			}
+			approvalID = text
+			delete(meta, "approvalId")
+		}
 		var identifier *string
 		if value, present := meta["readIdentifier"]; present {
 			text, ok := value.(string)
@@ -55,39 +65,60 @@ func (a resourceAPI) run(action registeredAction) web.Handler {
 
 		ctx := a.panel.withMemo(r, nil)
 		if requested {
-			return a.submittedReceipt(action.binding.attemptAPI(ctx, r.PathValue("key"), input, identifier, requestID))
+			return a.submittedReceipt(action.binding.attemptAPI(ctx, r.PathValue("key"), input, identifier, requestID, approvalID))
 		}
-		result, err := action.binding.runAPI(ctx, r.PathValue("key"), input, identifier)
+		result, err := action.binding.runAPI(ctx, r.PathValue("key"), input, identifier, approvalID)
 		if rejectedStaleRecord(err) {
 			return web.Fail(&web.Error{Status: http.StatusConflict, Err: err})
+		}
+		// A nested action's refusal says nothing about the outer handler's effects.
+		if result.started && errors.Is(err, errApprovalConflict) && web.StatusOf(err) == http.StatusConflict {
+			return web.Abort(http.StatusConflict)
 		}
 		if err != nil {
 			return web.Fail(err)
 		}
 
-		if receipt, ok := result.(ActionReceipt); ok && receipt.Outcome == "accepted" {
-			return a.submittedReceipt(action.receipts.read(ctx, receipt.ID))
-		}
-		output := map[string]any{"outcome": "success"}
-		if project := action.template.api.resultUsing; project != nil {
-			here := newContext(ctx, nil)
-			here.actionFeedback = &actionOutcome{}
-			value, err := project(here, result)
-			// Even a validation error from the projection can follow a committed write.
-			if err != nil {
-				return web.Fail(&web.Error{Status: http.StatusInternalServerError, Err: err})
-			}
-			if value != nil {
-				output["result"] = value
-			}
-			if feedback := here.actionFeedback; feedback.outcome != "" {
-				output["outcome"] = feedback.outcome
-				output["message"] = feedback.message
-			}
+		if result.receiptID != "" {
+			return a.submittedReceipt(action.receipts.read(ctx, result.receiptID))
 		}
 
-		return web.JSON(map[string]any{"meta": output})
+		return web.JSON(map[string]any{"meta": result.meta})
 	}
+}
+
+type actionAPIResult struct {
+	started   bool
+	receiptID string
+	meta      map[string]any
+}
+
+// Project once after the write commits, before settling any approval or receipt.
+func (r *actionAPIResult) project(ctx context.Context, action *Action, result any) (string, error) {
+	if receipt, ok := result.(ActionReceipt); ok && receipt.Outcome == "accepted" {
+		r.receiptID = receipt.ID
+		return "accepted", nil
+	}
+	r.meta = map[string]any{"outcome": "success"}
+	if project := action.api.resultUsing; project != nil {
+		here := newContext(ctx, nil)
+		here.actionFeedback = &actionOutcome{}
+		value, err := project(here, result)
+		if err != nil {
+			return "unknown", &web.Error{Status: http.StatusInternalServerError, Err: err}
+		}
+		if value != nil {
+			r.meta["result"] = value
+		}
+		if feedback := here.actionFeedback; feedback.outcome != "" {
+			r.meta["outcome"] = feedback.outcome
+			r.meta["message"] = feedback.message
+
+			return feedback.outcome, nil
+		}
+	}
+
+	return "success", nil
 }
 
 func (a resourceAPI) submittedReceipt(receipt ActionReceipt, err error) *web.Response {
@@ -141,6 +172,12 @@ func (a *ActionAPI) response(r *web.Request, next web.Next) *web.Response {
 		problems = []map[string]any{{"status": "500", "title": "Check the result before continuing."}}
 	case response.Status == http.StatusConflict && errors.Is(response.Cause(), ErrStaleRecord):
 		problems = []map[string]any{{"status": "409", "code": "stale", "detail": staleRecordMessage}}
+	case response.Status == http.StatusConflict:
+		conflict, ok := errors.AsType[*web.Error](response.Cause())
+		if !ok || !errors.Is(conflict.Err, errApprovalConflict) {
+			return response
+		}
+		problems = []map[string]any{{"status": "409", "detail": conflict.Message}}
 	case response.Status == http.StatusUnprocessableEntity:
 		invalid, ok := errors.AsType[*web.InputError](response.Cause())
 		if !ok {

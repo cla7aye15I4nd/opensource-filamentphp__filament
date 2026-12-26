@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/filamentphp/filament-laravel-go/internal/keys"
 	"go.laravel.com/auth"
 )
 
@@ -33,7 +34,7 @@ type registeredAction struct {
 	owner     ActionSource
 	binding   *recordBinding
 	receipts  *receiptMethods
-	proposals *proposalBinding
+	approvals *approvalMethods
 	// handler names the application function a typed handler runs.
 	handler string
 }
@@ -42,8 +43,8 @@ type recordBinding struct {
 	required   bool
 	identifier func(*Context) (string, error)
 	checked    func(*Context, string) (Method, error)
-	runAPI     func(context.Context, string, map[string]any, *string) (any, error)
-	attemptAPI func(context.Context, string, map[string]any, *string, string) (ActionReceipt, error)
+	runAPI     func(ctx context.Context, key string, input map[string]any, identifier *string, approvalID string) (actionAPIResult, error)
+	attemptAPI func(ctx context.Context, key string, input map[string]any, identifier *string, requestID, approvalID string) (ActionReceipt, error)
 }
 
 // Actions replaces the resource's named actions.
@@ -71,8 +72,11 @@ func registerActions(source ActionSource, actions []RegisteredAction) actionRegi
 		if registered.template.requiresReadIdentifier && registered.binding == nil {
 			panic("filament: RequiresReadIdentifier needs a shared record handler")
 		}
-		if registered.template.proposals != nil && registered.proposals == nil {
-			panic(fmt.Sprintf("filament: action %q with proposals needs a shared record handler with input", name))
+		if registered.template.approval != nil && registered.approvals == nil {
+			panic(fmt.Sprintf("filament: action %q requires approval, which needs a resource Handler or RecordHandler", name))
+		}
+		if approval := registered.template.approval; approval != nil && approval.appliedByReviewer && registered.approvals.place == nil {
+			panic("filament: AppliedByReviewer needs a shared record handler with input")
 		}
 		if registered.template.IsRetryable() && registered.receipts == nil {
 			panic(fmt.Sprintf("filament: retryable action %q requires a resource handler with AuthorizeResultUsing", name))
@@ -101,7 +105,10 @@ func LookupAction(source ActionSource, name string) (*Action, error) {
 		action.isRegistered = registered.isRegistered
 		action.recordBinding = registered.binding
 		action.receipts = registered.receipts
-		action.proposalBinding = registered.proposals
+		action.approvals = registered.approvals
+		if action.approvals != nil && action.approvals.place != nil {
+			action.approvals.place(action)
+		}
 	}
 	if action.create != nil {
 		action.create.inherit(action)
@@ -188,17 +195,26 @@ func (a *Action) Handler[T, Input, Result any](call func(context.Context, *T, In
 }
 
 func (h *recordHandler[T, Input, Result]) Run(ctx context.Context, resource *Resource[T], key any, input Input) (Result, error) {
-	return h.run(ctx, resource, key, nil, false, func(context.Context, *T) (Input, error) { return input, nil })
+	return h.run(ctx, resource, key, nil, nil, nil, func(context.Context, *T) (Input, error) { return input, nil })
 }
 
 func (h *recordHandler[T, Input, Result]) RunWithReadIdentifier(ctx context.Context, resource *Resource[T], key any, input Input, identifier string) (Result, error) {
-	return h.run(ctx, resource, key, &identifier, false, func(context.Context, *T) (Input, error) { return input, nil })
+	return h.run(ctx, resource, key, &identifier, nil, nil, func(context.Context, *T) (Input, error) { return input, nil })
 }
 
-func (h *recordHandler[T, Input, Result]) run(ctx context.Context, resource *Resource[T], key any, identifier *string, viaAPI bool, prepare func(context.Context, *T) (Input, error)) (Result, error) {
+func (h *recordHandler[T, Input, Result]) run(ctx context.Context, resource *Resource[T], key any, identifier *string, output *actionAPIResult, approved *approvedRun, prepare func(context.Context, *T) (Input, error)) (Result, error) {
 	var zero Result
 	if err := checkAction(ctx, resource, h.template); err != nil {
 		return zero, err
+	}
+	if h.template.approval != nil && approved == nil {
+		target, err := keys.Model(key)
+		if err != nil {
+			return zero, err
+		}
+		if approved, err = bindApproval(h.template, resource).directRun(&target, identifier); err != nil {
+			return zero, err
+		}
 	}
 	if h.template.requiresReadIdentifier && resource.version == nil {
 		return zero, errors.New("filament: configure ReadIdentifierUsing on the resource")
@@ -213,17 +229,43 @@ func (h *recordHandler[T, Input, Result]) run(ctx context.Context, resource *Res
 		if err != nil {
 			return zero, err
 		}
+		if approved != nil {
+			if ctx, err = approved.authorize(ctx, &record, input); err != nil {
+				return zero, err
+			}
+		}
+		if output != nil {
+			output.started = true
+		}
 
 		return h.binding(resource).invoke(ctx, key, "", func(ctx context.Context) (Result, error) {
-			return h.call(ctx, &record, input)
+			return h.invoke(ctx, &record, input)
 		})
 	}
-	// A rejected API request must not leave writes behind, even without a freshness check.
-	if viaAPI || check {
-		return runActionTransaction(ctx, run)
+	if approved == nil && output == nil && !check {
+		return run(ctx)
+	}
+	var result Result
+	var outcome string
+	execute := func(ctx context.Context) error {
+		var err error
+		result, err = runActionTransaction(ctx, run)
+		if err == nil && output != nil {
+			outcome, err = output.project(ctx, h.template, result)
+		} else {
+			outcome = acceptedOutcome(result)
+		}
+
+		return err
+	}
+	var err error
+	if approved != nil {
+		err = approved.run(ctx, execute, func() string { return outcome })
+	} else {
+		err = execute(ctx)
 	}
 
-	return run(ctx)
+	return result, err
 }
 
 func (h *recordHandler[T, Input, Result]) registration(source ActionSource) registeredAction {
@@ -257,7 +299,7 @@ func (h *recordHandler[T, Input, Result]) registration(source ActionSource) regi
 
 			return NewWriteMethod(func(ctx *Context, input Input) (any, error) {
 				return pageHandlerResult(h.binding(resource).invoke(ctx.Context, key, "", func(ctx context.Context) (Result, error) {
-					return h.call(ctx, &record, input)
+					return h.invoke(ctx, &record, input)
 				}))
 			}), nil
 		},
@@ -269,45 +311,27 @@ func (h *recordHandler[T, Input, Result]) registration(source ActionSource) regi
 		if api.resultType != nil && api.resultType != reflect.TypeFor[Result]() {
 			panic("filament: ResultUsing must match the handler's result type")
 		}
-		binding.runAPI = func(ctx context.Context, key string, raw map[string]any, identifier *string) (any, error) {
-			return h.run(ctx, resource, key, identifier, true, func(ctx context.Context, record *T) (Input, error) {
+		binding.runAPI = func(ctx context.Context, key string, raw map[string]any, identifier *string, approvalID string) (actionAPIResult, error) {
+			var output actionAPIResult
+			approved, err := h.apiApproval(ctx, resource, key, identifier, approvalID)
+			if err != nil {
+				return output, err
+			}
+			if approved != nil {
+				identifier = approved.snapshot.ReadIdentifier
+			}
+			_, err = h.run(ctx, resource, key, identifier, &output, approved, func(ctx context.Context, record *T) (Input, error) {
 				return actionInput[T, Input](ctx, record, h.template, raw)
 			})
+
+			return output, err
 		}
-		binding.attemptAPI = func(ctx context.Context, key string, raw map[string]any, identifier *string, id string) (ActionReceipt, error) {
-			return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: id, APIInput: raw}, identifier)
+		binding.attemptAPI = func(ctx context.Context, key string, raw map[string]any, identifier *string, id, approvalID string) (ActionReceipt, error) {
+			return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: id, APIInput: raw}, identifier, approvalID)
 		}
 	}
 
-	registered := registeredAction{template: h.template, method: method, owner: source, binding: binding, receipts: h.binding(resource).methods(resource.actionSubjectKey), handler: h.name}
-	if settings := h.template.proposals; settings != nil {
-		schema := settings.check(reflect.TypeFor[T](), h.template.actionSchema)
-		if h.template.requiresReadIdentifier {
-			// Applying compares the locked record with the reviewed values instead.
-			panic(fmt.Sprintf("filament: action %q with proposals can't require a read identifier", h.template.GetKey()))
-		}
-		binding := &proposalBinding{
-			name: h.template.GetKey(), settings: settings, schema: schema,
-			subject: func(ctx *Context) (*proposalSubject, error) {
-				key, err := resource.actionSubjectKey(ctx)
-				if err != nil {
-					return nil, nil
-				}
-				record, err := resource.findViewableRecord(ctx, key)
-				if err != nil || record == nil {
-					return nil, err
-				}
-				scope, err := resource.proposalScope(ctx, record)
-				if err != nil {
-					return nil, err
-				}
-
-				return &proposalSubject{ctx: recordContext(ctx, record), record: record, scope: scope}, nil
-			},
-		}
-		binding.form = func(ctx *Context) (*Form, error) { return suggestionForm(resource, binding, ctx) }
-		registered.proposals = binding
-	}
+	registered := registeredAction{template: h.template, method: method, owner: source, binding: binding, receipts: h.binding(resource).methods(resource.actionSubjectKey), approvals: h.approvalMethods(resource), handler: h.name}
 
 	return registered
 }
@@ -388,9 +412,19 @@ func (h *inputHandler[Input, Result]) Run(ctx context.Context, source ActionSour
 	}
 
 	resource, _ := source.(ResourceReader)
+	if h.template.approval != nil {
+		approved, err := bindKeylessApproval(h.template, source).directRun(nil, nil)
+		if err == nil {
+			ctx, err = approved.authorize(ctx, nil, input)
+		}
+		if err != nil {
+			var zero Result
+			return zero, err
+		}
+	}
 
 	return h.binding(resource).invoke(ctx, nil, "", func(ctx context.Context) (Result, error) {
-		return h.call(ctx, input)
+		return h.invoke(ctx, input)
 	})
 }
 
@@ -407,7 +441,7 @@ func (h *inputHandler[Input, Result]) registration(source ActionSource) register
 		return pageHandlerResult(h.Run(ctx.Context, source, input))
 	})
 
-	registered := registeredAction{template: h.template, method: method, owner: source, handler: h.name}
+	registered := registeredAction{template: h.template, method: method, owner: source, approvals: h.approvalMethods(source), handler: h.name}
 	if resource, ok := source.(ResourceReader); ok {
 		registered.receipts = h.binding(resource).methods(nil)
 	}

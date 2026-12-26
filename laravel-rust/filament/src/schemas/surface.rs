@@ -33,6 +33,11 @@ impl Surfaces {
         self.contains("modal")
     }
 
+    #[cfg(feature = "database")]
+    pub(crate) fn configured_modal(&self) -> Option<&Modal> {
+        self.0.get("modal")
+    }
+
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.0.contains_key(name)
     }

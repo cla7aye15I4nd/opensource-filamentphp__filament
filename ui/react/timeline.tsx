@@ -7,6 +7,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { TimelineProps, TimelineSourcePage } from '../core/contract'
+import { ApprovalControls, ApprovalEntry } from './approval-entry'
 import { Button } from './button'
 import { useComponentMethod } from './component-methods'
 import { focusFragment } from './follow-fragment'
@@ -34,6 +35,10 @@ function TextEntry({ entry }: TimelineEntryProps) {
 
 timelineRenderers.set('text', { Entry: TextEntry })
 timelineRenderers.set('history', { Entry: HistoryEntry })
+timelineRenderers.set('approvals', {
+    Controls: ApprovalControls,
+    Entry: ApprovalEntry,
+})
 
 function compare(left: string, right: string) {
     return left < right ? -1 : left > right ? 1 : 0
@@ -280,9 +285,7 @@ export function Timeline({
                     })}
                 </Activity>
             ) : (
-                !renderers.some(({ renderer }) => renderer.Controls) && (
-                    <p>No activity yet</p>
-                )
+                <p className="fi-sc-timeline-empty">No activity yet</p>
             )}
             {pages.some((page) => page.nextCursor !== null) && (
                 <Button

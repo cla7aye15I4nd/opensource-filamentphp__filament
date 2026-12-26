@@ -80,23 +80,28 @@ func receiptKey(scope any, requestID string) (string, error) {
 }
 
 func receiptHash(identity, input any) (string, error) {
-	// Normalize JSON object order even for nested custom marshalers. Never round integer IDs through float64.
-	raw, err := json.Marshal([]any{identity, input})
-	if err != nil {
-		return "", err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var values any
-	if err := decoder.Decode(&values); err != nil {
-		return "", err
-	}
-	canonical, err := json.Marshal(values)
+	canonical, err := canonicalJSON([]any{identity, input})
 	if err != nil {
 		return "", err
 	}
 
 	return fmt.Sprintf("%x", sha256.Sum256(canonical)), nil
+}
+
+// canonicalJSON normalizes object order even for nested custom marshalers. It never rounds integer IDs through float64.
+func canonicalJSON(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var values any
+	if err := decoder.Decode(&values); err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(values)
 }
 
 func lookupReceipt(ctx context.Context, key string) (storedReceipt, error) {

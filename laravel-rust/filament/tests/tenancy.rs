@@ -7,7 +7,10 @@ use std::future::ready;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use filament::actions::{Action, ActionFailed, DeleteAction, StaleRecord};
+use filament::actions::{
+    Action, ActionFailed, Approval, ApprovalContext, ApprovalRounds, Approvals, DeleteAction,
+    StaleRecord,
+};
 use filament::forms::{FileUpload, Form, Repeater, Select, TextInput};
 use filament::history::Tracking;
 use filament::pages::tenancy::{EditTenantProfile, RegisterTenant};
@@ -259,6 +262,134 @@ async fn history_rechecks_the_resource_tenant_even_for_a_bound_subject() -> lara
         scopes.push(shared["props"]["scope"].clone());
     }
     assert_ne!(scopes[0], scopes[1]);
+    Ok(())
+}
+
+// A model-backed user, which approvals store as the requester, with access to every tenant.
+#[model(table = "members")]
+#[derive(Default, auth::Authenticatable)]
+struct Member {
+    id: u64,
+    #[serde(skip)]
+    password: Option<PasswordHash>,
+    #[serde(skip)]
+    remember_token: Option<auth::RememberToken>,
+}
+
+impl HasTenants<Organization> for Member {
+    async fn get_tenants(&self, _: &str) -> laravel::Result<Vec<Organization>> {
+        Organization::query()
+            .order_by(Organization::id.asc())
+            .get()
+            .await
+    }
+
+    fn can_access_tenant(&self, _: &Organization) -> impl Future<Output = laravel::Result<bool>> {
+        ready(Ok(true))
+    }
+}
+
+async fn mark_project(_: &Member, _: Project, _: Value) -> laravel::Result<()> {
+    Ok(())
+}
+
+#[laravel::test]
+async fn approval_requests_stay_in_the_tenant_that_made_them_even_for_a_shared_record()
+-> laravel::Result<()> {
+    let anyone = |_: &Member, _: ApprovalContext<'_, Project>| true;
+    let mark = Action::new("mark")
+        .schema([TextInput::new("note")])
+        .handler(mark_project)
+        .requires_approval(
+            Approval::new()
+                .authorize_request_using(anyone)
+                .authorize_decision_using(anyone),
+        );
+    let catalogue = Arc::new(
+        Resource::<_, Member>::new(Project::query)
+            .slug("catalogue")
+            .scope_to_tenant(false)
+            .actions([&mark]),
+    );
+    let project =
+        || Subject::of::<Project>().resolve_using(|_| async { Project::find_or_fail(12).await });
+    let button = mark.for_subject(&catalogue)?.subject(project());
+    let timeline = Timeline::new()
+        .subject(project())
+        .sources([Approvals::for_record(&catalogue)]);
+    let workspace = Panel::new("app")
+        .login::<Member>()
+        .can_access_panel(true)
+        .tenant::<Organization>()
+        .tenant_slug_attribute(Organization::slug)
+        .resources([Arc::clone(&catalogue)])
+        .pages([Page::new("review").content((button, timeline))]);
+    let app = common::configure([])
+        .with_providers(|providers| {
+            providers.add(workspace);
+        })
+        .with_migrations(migrations())
+        .create();
+    let member = Member {
+        id: 7,
+        ..Member::default()
+    };
+    app.scope(async || {
+        seed_projects().await?;
+        db::default_connection()?
+            .transaction(ApprovalRounds::migrate)
+            .await
+    })
+    .await?;
+    let call = async |tenant: &str, component: &str, method: &str, arguments: Value| {
+        let page = app
+            .get(format!("/app/{tenant}/review"))
+            .acting_as(&member)
+            .header("X-Inertia", "true")
+            .await
+            .json();
+        app.post(page["props"]["page"]["methodsUrl"].as_str().unwrap())
+            .acting_as(&member)
+            .json(common::call(component, method, arguments, json!({})))
+            .await
+    };
+    let submit = common::call("form", "submit", json!({}), json!({"note": "Recount"}));
+    let arguments = json!({"surface": "modal", "key": "modal", "mount": {}, "request": submit});
+    let body = call("north", "mark", "applySurface", arguments)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(body["result"]["outcome"], "cancel");
+    let id = app
+        .scope(async || {
+            db::table("filament_approval_rounds")
+                .value::<String>("id")
+                .await
+        })
+        .await?
+        .unwrap();
+    let entries = async |tenant: &str| {
+        let body = call(tenant, "timeline", "getTimeline", json!({}))
+            .await
+            .assert_ok()
+            .json();
+        body["result"]["sources"][0]["entries"].clone()
+    };
+    assert_eq!(entries("north").await.as_array().map(Vec::len), Some(1));
+    assert_eq!(entries("south").await, json!([]));
+    let approve = json!({"id": id, "decision": "approve"});
+    call("south", "timeline", "approvals:decide", approve)
+        .await
+        .assert_not_found();
+    let undecided = app
+        .scope(async || {
+            db::table("filament_approval_rounds")
+                .filter(db::col("decision").is_null())
+                .count()
+                .await
+        })
+        .await?;
+    assert_eq!(undecided, 1);
     Ok(())
 }
 

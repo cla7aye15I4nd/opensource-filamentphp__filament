@@ -88,7 +88,7 @@ Where the persistence layer supports soft deletion, a resource can offer three s
 
 By default, reads exclude soft-deleted records, including in search results and relationships. A resource can let authorized callers include deleted records or ask for just those records.
 
-Suppose you leave an edit form open while someone deletes and restores the record. Even if every value looks the same, you must [resolve the conflict](collaboration.md#live-editing-guarantees) before saving that draft. Restoration doesn't resume pending work or make earlier proposals or approvals current. Check the target and applicable rules again before proceeding.
+Suppose you leave an edit form open while someone deletes and restores the record. Even if every value looks the same, you must [resolve the conflict](collaboration.md#live-editing-guarantees) before saving that draft. Restoration doesn't resume pending work or make earlier approvals current. Check the target and applicable rules again before proceeding.
 
 ## Relationships
 

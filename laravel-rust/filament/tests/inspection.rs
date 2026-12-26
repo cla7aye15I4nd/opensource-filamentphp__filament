@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
-use filament::actions::{Action, DeleteAction, ResultContext};
+use filament::actions::{Action, Approval, ApprovalContext, DeleteAction, ResultContext};
 use filament::forms::{Select, TextInput};
 use filament::history::Tracking;
 use filament::resources::{Api, Attribute, AttributeGroup, DataSource, RecordList, Resource};
@@ -83,7 +83,7 @@ impl Attributes for ProjectAttribute {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Rename {
     name: String,
 }
@@ -119,11 +119,24 @@ fn staff(rate_limit: u32, rename_api: bool) -> Panel {
         ))
         .rate_limit("rename", Limit::per_minute(rate_limit))
         .handler(rename_project)
+        .requires_approval(
+            Approval::new()
+                .shared_across_panels(["old"])
+                .shared_across_panels(["staff", "app", "staff"]),
+        )
         .requires_read_identifier(true)
         .api(rename_api);
     let archive = Action::new("archive")
         .retryable(true)
         .record_handler(archive_project)
+        .requires_approval(
+            Approval::new()
+                .shared_across_panels(["app", "staff"])
+                .without_shared_panels()
+                .authorize_direct_run_using(|user: &User, _: ApprovalContext<'_, Project>| {
+                    user.manager
+                }),
+        )
         .authorize_result_using(|_: &User, _: ResultContext<'_, Project>| true)
         .api(true);
     let delete = DeleteAction::<Project, User>::new();
@@ -229,6 +242,7 @@ async fn shows_which_interfaces_expose_each_read_and_action_without_reading_or_w
             let inspection = panel.inspect().await?;
 
             assert_facts(fixture()["facts"].as_object().unwrap(), &inspection);
+            assert!(fact(&inspection, "resources.projects.actions.archive.approvalPanels").is_none());
             assert_eq!(*queries.lock().unwrap(), Vec::<String>::new());
             assert_eq!(db::table("projects").count().await?, 1);
             Ok::<_, laravel::Error>(())

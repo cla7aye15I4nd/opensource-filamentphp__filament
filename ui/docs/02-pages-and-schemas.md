@@ -216,6 +216,14 @@ Filament loads a deferred component or child schema when it comes into view. A [
 
 The `history` renderer shows the source, requester, actor, group, reason and changed fields. When the server omits both `before` and `after`, the renderer shows only that the field changed. A single omitted side is unavailable, while `null` and an empty string are distinct values.
 
+The `approvals` renderer reads `ApprovalTimelineEntryData`. For actions the requester runs, `input` lists the visible values and `canDecide` allows a decision. When `canRun` is true, `confirmation` supplies the action's heading, description, button labels and color.
+
+The renderer records a decision with the source's `decide` method and `{ id, decision, explanation }`, where `decision` is `approve`, `reject` or `requestChanges` and `explanation` is optional. It runs an approved request with the source's `run` method and `{ id }`. Return the success redirect URL or `null` to reload the current page.
+
+When the reviewer applies changes, send `fields` instead, leave `input` empty and count unreadable changes in `hiddenFields` without sending their values. Each visible field includes its `original`, `current` and `suggested` values. `canDecide` allows rejection or a request for changes. `canApply` opens the timeline's `applyApproval` surface with `{ id }`. Submitting the `approval` form adds the optional `explanation` to the mount arguments.
+
+After approval, `reviewed` holds the value the reviewer applied, including `null` if they cleared the field. When it differs from `suggested`, the timeline shows the originally requested value beneath the applied change.
+
 For sources that can change records or permissions between pages, set `props.scope` to a stable string identifying the current scope. When the scope changes during pagination, the timeline drops previous results and requests the first page again.
 
 The timeline sorts entries by `occurredAt` (newest first), then source key and entry ID. To link to an entry on a page, use a URL fragment such as `#timeline=timeline&source=projects&entry=opened` with the absolute component key, source key and entry ID. The mounted timeline requests the entry from its source and focuses it only if the server returns it.

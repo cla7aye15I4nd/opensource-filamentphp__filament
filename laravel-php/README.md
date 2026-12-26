@@ -31,6 +31,7 @@ Follow the [installation guide](docs/01-introduction/02-installation.md) to add 
 - [Actions](docs/06-actions/01-overview.md), [modals](docs/06-actions/02-modals.md), [action groups](docs/06-actions/03-grouping-actions.md), a [create action](docs/06-actions/04-create.md) and a [delete action](docs/06-actions/07-delete.md)
 - [Shared actions](docs/06-actions/01-overview.md#sharing-an-action-across-interfaces) on panels and resources, callable from a schema or without a page
 - [Bulk actions](docs/06-actions/01-overview.md#running-an-action-on-selected-records) for selected resource records with a separate transaction and result for each key
+- [Approvals](docs/06-actions/09-approvals.md) that bind a reviewer's decision to one execution of a shared action, including bulk actions, actions without a record, changes the reviewer edits and applies, and standalone decisions
 - [Resources](docs/08-resources/01-overview.md) with [list pages](docs/08-resources/03-listing-records.md), scoped lookups, readable attributes, named lists, filtering, sorting and pagination
 - An opt-in [resource API](docs/08-resources/02-api.md) for declared record attributes, searchable lists and shared record actions, with an optional OpenAPI 3.1 document
 - [Panel inspection](docs/02-panels/08-inspection.md) of which interfaces expose each read and action, and the restrictions each applies

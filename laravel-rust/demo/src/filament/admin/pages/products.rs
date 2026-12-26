@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
-use filament::actions::Action;
+use filament::actions::{Action, Approval, ApprovalContext, Approvals};
 use filament::forms::TextInput;
 use filament::infolists::TextEntry;
-use filament::proposals::{Operation, Proposals};
 use filament::resources::Resource;
 use filament::schemas::{Section, Timeline};
 use filament::{Attribute, Attributes, Context, Page, Subject};
-use laravel::OrAbort;
 use laravel::numeric::Decimal;
+use laravel::{Enum, OrAbort};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -29,7 +28,7 @@ impl Attributes for ProductAttribute {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Correction {
     price: String,
     stock: i64,
@@ -54,27 +53,38 @@ async fn correct_product(
 
 pub fn resource_and_page() -> (Arc<Resource<Product, User>>, Page) {
     let correct = Action::new("correct")
+        .label("Correct product details")
         .schema([
             TextInput::from_attribute(ProductAttribute::Price)
+                .label("Price (£)")
                 .required(true)
                 .numeric()
-                .min_value(0.01)
-                .prefix("£"),
+                .min_value(0.01),
             TextInput::from_attribute(ProductAttribute::Stock)
                 .required(true)
                 .integer()
                 .min_value(0),
         ])
         .handler(correct_product)
-        .proposals(
-            Proposals::new([ProductAttribute::Price, ProductAttribute::Stock]).authorize_using(
-                |user: &User, operation: Operation, _: &Product| match operation {
-                    Operation::Suggest | Operation::View => true,
-                    Operation::Dismiss | Operation::Apply => user.manages_prices,
-                },
-            ),
+        .requires_approval(
+            Approval::new()
+                .applied_by_reviewer(true)
+                .authorize_request_using(|user: &User, _: ApprovalContext<'_, Product>| {
+                    !user.manages_prices
+                })
+                .authorize_view_using(|_: &User, _: ApprovalContext<'_, Product>| true)
+                .authorize_decision_using(|user: &User, _: ApprovalContext<'_, Product>| {
+                    user.manages_prices
+                })
+                .authorize_direct_run_using(|user: &User, _: ApprovalContext<'_, Product>| {
+                    user.manages_prices
+                }),
         );
-    let products = Arc::new(Resource::new(Product::query).actions([&correct]));
+    let products = Arc::new(
+        Resource::new(Product::query)
+            .attributes(ProductAttribute::VARIANTS)
+            .actions([&correct]),
+    );
 
     let page = Page::new("products").content([Section::new(|context: Context| async move {
         Ok(context.subject::<Product>()?.or_abort(404)?.name.clone())
@@ -89,7 +99,7 @@ pub fn resource_and_page() -> (Arc<Resource<Product, User>>, Page) {
                 .await
         }),
     )
-    .description("Anyone can suggest a correction. Only price managers can apply it.")
+    .description("Staff can request corrections. Price managers can review requests or make corrections directly.")
     .schema((
         TextEntry::new("price")
             .prefix("£")
@@ -103,9 +113,8 @@ pub fn resource_and_page() -> (Arc<Resource<Product, User>>, Page) {
             }),
         correct
             .for_subject(&products)
-            .expect("registered correct action")
-            .suggest(),
-        Timeline::new().sources([Proposals::for_record(&products)]),
+            .expect("registered correct action"),
+        Timeline::new().sources([Approvals::for_record(&products)]),
     ))]);
 
     (products, page)

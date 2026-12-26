@@ -10,10 +10,12 @@ use Filament\Actions\ActionResult;
 use Filament\Actions\ResourceAction;
 use Filament\Actions\StaleRecord;
 use Filament\Context;
+use Filament\Notifications\Notification;
 use Filament\Schemas\Method;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
@@ -52,6 +54,19 @@ trait RunsActions
 
     public function isAuthorized(Context $context): bool
     {
+        if ($this->approval?->isAppliedByReviewer()) {
+            try {
+                $record = $this->resolveHandlerRecord(null, $context);
+            } catch (ModelNotFoundException) {
+                return false;
+            }
+            $approval = $this->getApproval();
+            $key = $this->pageActionKey($context);
+            if (! $approval?->canReadFields($record) || (! $approval->canRunDirectly($record, $key) && ! $approval->canRequest($record, $key, []))) {
+                return false;
+            }
+        }
+
         return $this->allowsAuthorization($context);
     }
 
@@ -171,19 +186,21 @@ trait RunsActions
      */
     protected function execute(Context $context, array $arguments, array $data = []): mixed
     {
+        abort_if($this->approval === null && isset($arguments['approvalId']), 409);
+
         if ($this->handler !== null) {
             $this->ensureRegistered?->__invoke($context);
             // A delayed retry must not fall through to an ordinary write.
             abort_if(! $this->isRetryable() && isset($arguments['requestId']), 409);
 
-            if ($this->requiresRecordLock || $this->requiresReadIdentifier || array_key_exists('readIdentifier', $arguments)) {
+            if ($this->approval !== null || $this->requiresRecordLock || $this->requiresReadIdentifier || array_key_exists('readIdentifier', $arguments)) {
                 $identifier = array_key_exists('readIdentifier', $arguments)
                     ? (is_string($arguments['readIdentifier']) ? $arguments['readIdentifier'] : '')
                     : null;
                 unset($arguments['readIdentifier']);
 
                 try {
-                    if ($this->isRetryable()) {
+                    if ($this->approval !== null || $this->isRetryable()) {
                         return $this->executeChecked($context, $arguments, $data, $identifier);
                     }
 
@@ -226,6 +243,25 @@ trait RunsActions
         $receipt = null;
         $target = null;
         $requestId = null;
+        $approvalId = null;
+
+        if (($approval = $action->getApproval()) !== null) {
+            $target = $action->pageActionKey($context);
+            $approvalId = $arguments['approvalId'] ?? null;
+            $previous = $arguments['previousApprovalId'] ?? null;
+            if (($approvalId !== null && ! is_string($approvalId)) || ($previous !== null && ! is_string($previous))) {
+                abort(422);
+            }
+
+            if ($approvalId === null && ! $approval->canRunDirectly($target === null ? null : $this->resource?->resolveActionRecord($target), $target)) {
+                // Submitting again replaces the requester's open request, so an earlier approval stops being current.
+                $action->requestApproval($target, $data, $previous === null ? $approval->findOpenRequest($target) : $approval->find($previous), $identifier);
+                Notification::make('filament:approval-requested')->title('Approval requested')->success()->send();
+
+                // The action hasn't run, so close the modal without its success feedback or redirect.
+                throw new ActionInterrupted('cancel', false);
+            }
+        }
 
         if ($this->isRetryable()) {
             $requestId = $arguments['requestId'] ?? null;
@@ -234,8 +270,8 @@ trait RunsActions
                 abort(422);
             }
 
-            $target = $action->pageReceiptKey($context);
-            [$receipt, $fresh] = $action->claimReceipt($target, $data, $requestId, $identifier);
+            $target = $action->pageActionKey($context);
+            [$receipt, $fresh] = $action->claimReceipt($target, $data, $requestId, $identifier, approvalId: $approvalId);
 
             if (! $fresh) {
                 $outcome = $action->result($requestId)->outcome;
@@ -253,7 +289,7 @@ trait RunsActions
 
         $started = false;
         $handlerResult = null;
-        $run = static function (self $action) use ($context, $arguments, $parameters, $receipt, $requestId, $target, &$started, &$handlerResult): mixed {
+        $run = static function (self $action) use ($context, $arguments, $parameters, $receipt, $requestId, $target, $approvalId, &$started, &$handlerResult): mixed {
             $parameters['action'] = $action;
             $isShared = $action->handler !== null;
 
@@ -262,7 +298,8 @@ trait RunsActions
             } else {
                 $action->evaluate($action->before, $context, $parameters);
                 $started = true;
-                $result = $handlerResult = $receipt === null
+                // An approved run targets the approved record, not the page's subject.
+                $result = $handlerResult = $receipt === null && $approvalId === null
                     ? $action->action?->call($context, $arguments, $action, $parameters)
                     : $action->invokeHandler($target, $parameters['data'], null, $receipt);
                 $action->evaluate($action->after, $context, [...$parameters, 'result' => $result]);
@@ -286,7 +323,9 @@ trait RunsActions
 
         try {
             try {
-                if ($identifier !== null || ($receipt !== null && ($this->requiresRecordLock || $this->requiresReadIdentifier))) {
+                if ($action->approval !== null) {
+                    $result = $action->runApproved($target, $data, $identifier, $approvalId, $run);
+                } elseif ($identifier !== null || ($receipt !== null && ($this->requiresRecordLock || $this->requiresReadIdentifier))) {
                     $result = $action->withCurrentRecord($target, null, $identifier, $run);
                 } elseif ($this->usesDatabaseTransaction !== false && $action->evaluate($this->usesDatabaseTransaction, $context->inside(''), $parameters)) {
                     $result = $action->runInTransaction(static fn (): mixed => $run($action));

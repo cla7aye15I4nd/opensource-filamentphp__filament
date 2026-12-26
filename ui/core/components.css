@@ -50,6 +50,6 @@
 @import './inbox.css' layer(filament.components);
 @import './collaboration-center.css' layer(filament.components);
 @import './timeline.css' layer(filament.components);
+@import './approval-entry.css' layer(filament.components);
 @import './unordered-list.css' layer(filament.components);
 @import './discussion.css' layer(filament.components);
-@import './proposals.css' layer(filament.components);

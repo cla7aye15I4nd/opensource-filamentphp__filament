@@ -7,7 +7,6 @@ import (
 	"github.com/filamentphp/filament-laravel-go"
 	"github.com/filamentphp/filament-laravel-go/actions"
 	"github.com/filamentphp/filament-laravel-go/forms"
-	"github.com/filamentphp/filament-laravel-go/proposals"
 	"go.laravel.com/auth"
 	"go.laravel.com/model"
 
@@ -48,30 +47,33 @@ func correctProduct(ctx context.Context, product *models.Product, input productC
 }
 
 func products() *filament.Resource[models.Product] {
+	manager := func(ctx context.Context, _ *models.Product, _ actions.ApprovalTarget) error {
+		return auth.Allow(models.CurrentUser(ctx).ManagesPrices)
+	}
 	correct := actions.NewAction("correct").
+		Label("Correct product details").
 		Schema([]filament.Component{
 			forms.NewTextInputFromAttribute(ProductPrice).
+				Label("Price (£)").
 				Required(true).
 				Numeric().
-				MinValue(0.01).
-				Prefix("£"),
+				MinValue(0.01),
 			forms.NewTextInputFromAttribute(ProductStock).
 				Required(true).
 				Integer().
 				MinValue(0),
 		}).
-		Proposals(proposals.New(ProductPrice, ProductStock).
-			AuthorizeUsing(func(_ *filament.Context, user *models.User, operation proposals.Operation, _ *models.Product) error {
-				switch operation {
-				case proposals.Suggest, proposals.View:
-					return nil
-				case proposals.Dismiss, proposals.Apply:
-					return auth.Allow(user.ManagesPrices)
-				}
-
-				return auth.Allow(false)
-			})).
+		RequiresApproval(actions.NewApproval().
+			AppliedByReviewer(true).
+			AuthorizeRequestUsing(func(ctx context.Context, _ *models.Product, _ actions.ApprovalTarget) error {
+				return auth.Allow(!models.CurrentUser(ctx).ManagesPrices)
+			}).
+			AuthorizeViewUsing(func(context.Context, *models.Product, actions.ApprovalTarget) error { return nil }).
+			AuthorizeDecisionUsing(manager).
+			AuthorizeDirectRunUsing(manager)).
 		Handler(correctProduct)
 
-	return filament.NewResource[models.Product]().Actions(correct)
+	return filament.NewResource[models.Product]().
+		Attributes([]filament.ResourceAttribute{ProductPrice.Attribute(), ProductStock.Attribute()}).
+		Actions(correct)
 }

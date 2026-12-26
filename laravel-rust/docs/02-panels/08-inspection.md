@@ -57,11 +57,17 @@ When a resource has a [data source](../resources/data-sources), each read it pub
 
 Each action lists its handler, then the pages that place its button under `ui` and its route under `api`. Each interface shows the authorization, hidden and disabled settings, confirmation, rate limit, read identifier and retries it applies.
 
+`ui.approval` and `api.approval` show whether the action [requires approval](../actions/approvals). A callback that can allow a direct run makes the fact `dynamic`. Inspection doesn't run that callback.
+
+The action's `approvalPanels` lists the panel IDs configured to [share approvals](../actions/approvals#sharing-approvals-across-panels), when set.
+
 A resource's `liveUpdates` and `history` show whether its writes refresh other users' pages or appear in [record history](../schemas/record-history).
 
 ## Finding what isn't exposed
 
-A read or action without `ui` or `api` isn't exposed through that interface. When a page builds part of its content in a callback, `pages` is `unknown`, because that page may also show it.
+An action without `ui` has no button on a page, but users may still review or run it in an [approvals timeline](../actions/approvals#reviewing-requests-in-a-timeline). When a page builds part of its content in a callback, `pages` is `unknown`.
+
+A read or action without `api` has no API route.
 
 ## Resolving settings for a user
 

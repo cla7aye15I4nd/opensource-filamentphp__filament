@@ -39,11 +39,11 @@ func (h *recordHandler[T, Input, Result]) ResultDataUsing(project func(Result) m
 }
 
 func (h *recordHandler[T, Input, Result]) Attempt(ctx context.Context, resource *Resource[T], key any, input Input, requestID string) (ActionReceipt, error) {
-	return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: requestID, Input: &input}, nil)
+	return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: requestID, Input: &input}, nil, "")
 }
 
 func (h *recordHandler[T, Input, Result]) AttemptWithReadIdentifier(ctx context.Context, resource *Resource[T], key any, input Input, requestID, identifier string) (ActionReceipt, error) {
-	return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: requestID, Input: &input}, &identifier)
+	return h.binding(resource).attempt(ctx, key, ActionRequest[Input]{ID: requestID, Input: &input}, &identifier, "")
 }
 
 func (h *recordHandler[T, Input, Result]) Result(ctx context.Context, resource *Resource[T], requestID string) (ActionReceipt, error) {
@@ -85,7 +85,7 @@ func (h *inputHandler[Input, Result]) ResultDataUsing(project func(Result) map[s
 }
 
 func (h *inputHandler[Input, Result]) Attempt(ctx context.Context, resource ResourceReader, input Input, requestID string) (ActionReceipt, error) {
-	return h.binding(resource).attempt(ctx, nil, ActionRequest[Input]{ID: requestID, Input: &input}, nil)
+	return h.binding(resource).attempt(ctx, nil, ActionRequest[Input]{ID: requestID, Input: &input}, nil, "")
 }
 
 func (h *inputHandler[Input, Result]) Result(ctx context.Context, resource ResourceReader, requestID string) (ActionReceipt, error) {
@@ -113,13 +113,14 @@ type receiptBinding[Input, Result any] struct {
 	resource ResourceReader
 	guard    func(context.Context, ActionRequest[Input]) (bool, error)
 	project  func(Result) map[string]any
-	load     func(context.Context, any, ActionRequest[Input], *string) (func(context.Context) (Result, error), error)
+	load     func(context.Context, any, ActionRequest[Input], *string, *approvedRun) (func(context.Context) (Result, error), error)
+	approval *boundApproval
 }
 
 func (h *recordHandler[T, Input, Result]) binding(resource *Resource[T]) receiptBinding[Input, Result] {
 	binding := receiptBinding[Input, Result]{
-		template: h.template, resource: resource, project: h.project,
-		load: func(ctx context.Context, key any, request ActionRequest[Input], identifier *string) (func(context.Context) (Result, error), error) {
+		template: h.template, resource: resource, project: h.project, approval: bindApproval(h.template, resource),
+		load: func(ctx context.Context, key any, request ActionRequest[Input], identifier *string, approved *approvedRun) (func(context.Context) (Result, error), error) {
 			record, err := resource.actionRecord(ctx, key, h.template, identifier)
 			if err != nil {
 				return nil, err
@@ -131,8 +132,16 @@ func (h *recordHandler[T, Input, Result]) binding(resource *Resource[T]) receipt
 				}
 				request.Input = &input
 			}
+			if approved == nil {
+				return func(ctx context.Context) (Result, error) { return h.invoke(ctx, &record, *request.Input) }, nil
+			}
+			if _, err := approved.authorize(ctx, &record, *request.Input); err != nil {
+				return nil, err
+			}
 
-			return func(ctx context.Context) (Result, error) { return h.call(ctx, &record, *request.Input) }, nil
+			return func(ctx context.Context) (Result, error) {
+				return h.invoke(approved.mark(ctx), &record, *request.Input)
+			}, nil
 		},
 	}
 	if h.guard != nil {
@@ -154,9 +163,16 @@ func (h *recordHandler[T, Input, Result]) binding(resource *Resource[T]) receipt
 
 func (h *inputHandler[Input, Result]) binding(resource ResourceReader) receiptBinding[Input, Result] {
 	binding := receiptBinding[Input, Result]{
-		template: h.template, resource: resource, project: h.project,
-		load: func(_ context.Context, _ any, request ActionRequest[Input], _ *string) (func(context.Context) (Result, error), error) {
-			return func(ctx context.Context) (Result, error) { return h.call(ctx, *request.Input) }, nil
+		template: h.template, resource: resource, project: h.project, approval: bindKeylessApproval(h.template, resource),
+		load: func(ctx context.Context, _ any, request ActionRequest[Input], _ *string, approved *approvedRun) (func(context.Context) (Result, error), error) {
+			if approved == nil {
+				return func(ctx context.Context) (Result, error) { return h.invoke(ctx, *request.Input) }, nil
+			}
+			if _, err := approved.authorize(ctx, nil, *request.Input); err != nil {
+				return nil, err
+			}
+
+			return func(ctx context.Context) (Result, error) { return h.invoke(approved.mark(ctx), *request.Input) }, nil
 		},
 	}
 	if h.guard != nil {
@@ -178,6 +194,7 @@ type receiptIdentity struct {
 	Scope            receiptScope
 	Resource, Action string
 	Target           *string
+	Approval         string `json:",omitempty"`
 }
 
 func receiptModelTable(record any) string {
@@ -305,6 +322,12 @@ func (b receiptBinding[Input, Result]) visibleReceipt(ctx context.Context, ident
 	if err != nil {
 		return ActionReceipt{}, receiptReadError(err)
 	}
+	if b.approval != nil {
+		// The result stays tied to the approval that authorized it, under current permissions.
+		if err := b.approval.recheck(ctx, stored.Approval, request.Key); err != nil {
+			return ActionReceipt{}, err
+		}
+	}
 	receipt := ActionReceipt{ID: id, Outcome: row.Outcome, Data: map[string]any{}}
 	if missing || row.Data == nil || *row.Data == "null" {
 		return receipt, nil
@@ -335,13 +358,14 @@ func (b receiptBinding[Input, Result]) visibleReceipt(ctx context.Context, ident
 type actionAttempt struct {
 	id       string
 	previous ActionReceipt
+	approved *approvedRun
 	load     func(context.Context) error
 	invoke   func(context.Context) error
 	result   func() any
 	data     func() map[string]any
 }
 
-func (b receiptBinding[Input, Result]) prepare(ctx context.Context, target any, request ActionRequest[Input], identifier *string) (*actionAttempt, error) {
+func (b receiptBinding[Input, Result]) prepare(ctx context.Context, target any, request ActionRequest[Input], identifier *string, approvalID string) (*actionAttempt, error) {
 	if !b.template.retryable {
 		return nil, errors.New("filament: attempts require a retryable resource handler")
 	}
@@ -367,6 +391,44 @@ func (b receiptBinding[Input, Result]) prepare(ctx context.Context, target any, 
 	if err != nil {
 		return nil, err
 	}
+	var approved *approvedRun
+	switch {
+	case b.approval == nil && approvalID != "":
+		return nil, errApprovalNotRequired()
+	case b.approval != nil && approvalID == "":
+		if approved, err = b.approval.directRun(identity.Target, identifier); err != nil {
+			return nil, err
+		}
+		if err := b.approval.checkDirect(ctx, request.Key); err != nil {
+			return nil, err
+		}
+	case b.approval != nil:
+		// A refused approval claims nothing, so a corrected request may reuse the ID.
+		var input any
+		if request.APIInput == nil {
+			input = *request.Input
+		}
+		if approved, err = b.approval.prepareTarget(ctx, approvalID, identity.Target, input, identifier); err != nil {
+			return nil, err
+		}
+		if err := approved.precheck(ctx); err != nil {
+			return nil, err
+		}
+		// A used approval can only replay the attempt that used it, so a new request ID stores nothing.
+		round, err := b.approval.rounds.get(ctx, approvalID, false)
+		if err != nil {
+			return nil, err
+		}
+		if round.Outcome != nil {
+			if _, err := lookupReceipt(ctx, key); db.IsNotFound(err) {
+				return nil, errApprovalUnavailable()
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		identity.Approval = approvalID
+		identifier = approved.snapshot.ReadIdentifier
+	}
 	row, fresh, err := claimReceipt(ctx, key, identity, []any{request.Input, request.APIInput, identifier}, "unknown", missing)
 	if err != nil {
 		return nil, err
@@ -383,10 +445,11 @@ func (b receiptBinding[Input, Result]) prepare(ctx context.Context, target any, 
 	var invoke func(context.Context) (Result, error)
 
 	return &actionAttempt{
-		id: row.ID,
+		id:       row.ID,
+		approved: approved,
 		load: func(ctx context.Context) error {
 			var err error
-			invoke, err = b.load(ctx, target, request, identifier)
+			invoke, err = b.load(ctx, target, request, identifier, approved)
 
 			return err
 		},
@@ -420,12 +483,12 @@ func (a *actionAttempt) finish(ctx context.Context, outcome string) error {
 	return err
 }
 
-func (b receiptBinding[Input, Result]) attempt(ctx context.Context, target any, request ActionRequest[Input], identifier *string) (ActionReceipt, error) {
+func (b receiptBinding[Input, Result]) attempt(ctx context.Context, target any, request ActionRequest[Input], identifier *string, approvalID string) (ActionReceipt, error) {
 	viaAPI := request.APIInput != nil
 	if viaAPI {
 		b.resource = b.resource.apiReader()
 	}
-	attempt, err := b.prepare(ctx, target, request, identifier)
+	attempt, err := b.prepare(ctx, target, request, identifier, approvalID)
 	if err != nil {
 		return ActionReceipt{}, err
 	}
@@ -445,9 +508,24 @@ func (b receiptBinding[Input, Result]) attempt(ctx context.Context, target any, 
 
 		return attempt.result(), nil
 	}
-	if viaAPI || b.template.requiresReadIdentifier || identifier != nil {
-		_, err = runActionTransaction(ctx, run)
-	} else {
+	outcome := "success"
+	execute := func(ctx context.Context) error {
+		result, err := runActionTransaction(ctx, run)
+		if err == nil && viaAPI {
+			var output actionAPIResult
+			outcome, err = output.project(ctx, b.template, result)
+		} else if acceptedOutcome(result) != "" {
+			outcome = "accepted"
+		}
+
+		return err
+	}
+	switch {
+	case attempt.approved != nil:
+		err = attempt.approved.run(ctx, execute, func() string { return outcome })
+	case viaAPI || b.template.requiresReadIdentifier || identifier != nil:
+		err = execute(ctx)
+	default:
 		_, err = run(db.Writer(ctx))
 	}
 	if err != nil {
@@ -464,17 +542,6 @@ func (b receiptBinding[Input, Result]) attempt(ctx context.Context, target any, 
 	}
 	if receipt, ok := attempt.result().(ActionReceipt); ok && receipt.Outcome == "accepted" {
 		return b.result(ctx, request.ID)
-	}
-	outcome := "success"
-	if viaAPI && b.template.api.resultUsing != nil {
-		here := newContext(ctx, nil)
-		here.actionFeedback = &actionOutcome{}
-		if _, err := b.template.api.resultUsing(here, attempt.result()); err != nil {
-			return ActionReceipt{}, &web.Error{Status: http.StatusInternalServerError, Err: err}
-		}
-		if here.actionFeedback.outcome != "" {
-			outcome = here.actionFeedback.outcome
-		}
 	}
 	if outcome != "unknown" {
 		if err := attempt.finish(ctx, outcome); err != nil {
@@ -513,8 +580,9 @@ func (b receiptBinding[Input, Result]) methods(target func(*Context) (any, error
 				text, _ := value.(string)
 				identifier = &text
 			}
+			approvalID, _ := ctx.mount["approvalId"].(string)
 
-			return b.prepare(ctx.Context, key, ActionRequest[Input]{ID: id, Input: &input}, identifier)
+			return b.prepare(ctx.Context, key, ActionRequest[Input]{ID: id, Input: &input}, identifier, approvalID)
 		}),
 		result: NewMethod(func(ctx *Context, args struct {
 			RequestID string `json:"requestId"`

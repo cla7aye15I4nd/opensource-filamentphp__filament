@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::approval::{
+    ApprovalRequest, Guarded, Snapshot, approved, direct_outcome, ensure_approved, run_approved,
+    run_approved_recordless,
+};
 use super::handle::{HasActions, Signature};
 use super::{Action, ActionHandle, Actions, StaleRecord};
 use crate::Context;
@@ -47,12 +51,14 @@ impl Pending {
         resource: &str,
         action: &str,
         target: &Value,
+        approval: Option<&str>,
         scope: Scope,
     ) -> Arc<Self> {
         let identity = Identity {
             resource: resource.to_owned(),
             action: action.to_owned(),
             target: target.clone(),
+            approval: approval.map(str::to_owned),
         };
         Arc::new(Self {
             request_id: None,
@@ -446,7 +452,7 @@ pub(super) async fn settle(
         == 1)
 }
 
-fn digest(value: impl Serialize) -> laravel::Result<String> {
+pub(super) fn digest(value: impl Serialize) -> laravel::Result<String> {
     let mut value = serde_json::to_value(value)?;
     value.sort_all_objects();
     let mut digest = String::with_capacity(64);
@@ -493,6 +499,8 @@ struct Identity {
     resource: String,
     action: String,
     target: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<String>,
 }
 
 pub(super) enum Claim {
@@ -603,6 +611,7 @@ impl<F, S: Signature> ActionHandle<F, S> {
         owner: &impl HasActions<T>,
         access: &S::User,
         target: impl Serialize,
+        approval: Option<&str>,
     ) -> laravel::Result<Option<Arc<Pending>>>
     where
         S::User: 'static,
@@ -617,6 +626,7 @@ impl<F, S: Signature> ActionHandle<F, S> {
                 resource,
                 self.action.name(),
                 &serde_json::to_value(target)?,
+                approval,
                 Box::new(move || {
                     verify()?;
                     scope()
@@ -717,9 +727,10 @@ impl<F, S: Signature> ActionHandle<F, S> {
         };
         let mut started = false;
         let result = Pending::run(Some(&pending), Box::pin(run(&mut started))).await;
+        // Nothing ran when the approval or the record check refused the attempt.
         if !started
             && let Err(error) = &result
-            && error.is::<StaleRecord>()
+            && (error.is::<StaleRecord>() || self.action.approval.is_some())
         {
             settle(pending.id(), "unknown", "failure", &Data::new(), None).await?;
         }
@@ -765,6 +776,9 @@ pub(super) struct Attempt<'a, A, M: Model> {
     scope: Value,
     identifier: Option<&'a str>,
     pub(super) api: bool,
+    approval: Option<Guarded<A, M>>,
+    approval_id: Option<&'a str>,
+    approved_input: Option<Data>,
 }
 
 /// The JSON Schema pattern of a request ID that [`valid_id`] accepts, which also can't be `.`
@@ -779,7 +793,7 @@ pub(super) fn valid_id(request_id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
-impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
+impl<'a, A: Sync + 'static, M: Model + Serialize> Attempt<'a, A, M> {
     pub(super) fn new(
         resource: &'a Resource<M, A>,
         user: &'a A,
@@ -801,6 +815,9 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
             scope,
             identifier: None,
             api: false,
+            approval: None,
+            approval_id: None,
+            approved_input: None,
         })
     }
 
@@ -809,7 +826,21 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
         self
     }
 
+    // The API checks the approved input here and compares the mapped input under the lock.
+    pub(super) fn with_approval(
+        mut self,
+        approval: Option<Guarded<A, M>>,
+        id: Option<&'a str>,
+        approved_input: Option<Data>,
+    ) -> Self {
+        self.approval = approval;
+        self.approval_id = id;
+        self.approved_input = approved_input;
+        self
+    }
+
     async fn authorize(&self, target: &Value, data: Option<&Value>) -> laravel::Result<Option<M>> {
+        self.resource.authorize_view_any(self.user).await?;
         let guard = match &self.guard {
             Target::Resource(guard) if target.is_null() => {
                 (guard.authorize)(
@@ -835,6 +866,9 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
             .use_write_connection()
             .find(key)
             .await?;
+        if let Some(record) = &record {
+            self.resource.authorize_view(self.user, record).await?;
+        }
         (guard.authorize)(
             self.user,
             ResultContext {
@@ -850,21 +884,61 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
     }
 
     pub(super) async fn claim(&self, key: Option<M::Key>, data: Value) -> laravel::Result<Claim> {
-        let identity = Identity {
+        let mut identity = Identity {
             resource: self.resource.slug.clone(),
             action: self.action.to_owned(),
-            target: serde_json::to_value(key)?,
+            target: serde_json::to_value(&key)?,
+            approval: None,
         };
+        let record = self.authorize(&identity.target, Some(&data)).await?;
+        if let (Some(required), Some(id)) = (&self.approval, self.approval_id) {
+            let input = match &self.approved_input {
+                Some(input) => input.clone(),
+                None => data.as_object().cloned().or_abort(422)?,
+            };
+            let snapshot = match &key {
+                Some(key) => {
+                    Snapshot::single(key.to_string(), input, self.identifier.map(str::to_owned))
+                }
+                None => Snapshot::recordless(input),
+            };
+            let check = required.check(
+                self.resource,
+                self.user,
+                id,
+                record.as_ref(),
+                Some(&snapshot),
+            );
+            Box::pin(check).await?;
+            identity.approval = Some(id.to_owned());
+        } else if self.approval_id.is_some() {
+            return Err(laravel::abort(409));
+        } else if self.approval.is_some() {
+            let input = self
+                .approved_input
+                .as_ref()
+                .or_else(|| data.as_object())
+                .or_abort(422)?;
+            self.check_direct(&identity.target, record.as_ref(), input)
+                .await?;
+        }
+        let present = record.is_some();
         let mut stored = serde_json::to_value(&identity)?;
         stored["scope"] = self.scope.clone();
         let stored = serde_json::to_string(&stored)?;
         let request_id = self.request_id.to_owned();
-        let present = self
-            .authorize(&identity.target, Some(&data))
-            .await?
-            .is_some();
         let fingerprint = digest((&identity, self.api, data, self.identifier))?;
         if present || identity.target.is_null() {
+            // A new attempt needs an unused round. A repeated request ID reads its stored result.
+            if let (Some(required), Some(id)) = (&self.approval, &identity.approval)
+                && table()
+                    .filter(col("request_key").eq(&self.request_key))
+                    .count()
+                    .await?
+                    == 0
+            {
+                required.available(self.resource, id).await?;
+            }
             let id = uuid().to_string();
             if insert(&id, &self.request_key, &fingerprint, &stored, "unknown").await? {
                 return Ok(Claim::New(Arc::new(Pending {
@@ -885,6 +959,35 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
         Ok(Claim::Replay(receipt))
     }
 
+    async fn check_direct(
+        &self,
+        target: &Value,
+        record: Option<&M>,
+        input: &Data,
+    ) -> laravel::Result<()> {
+        match &self.approval {
+            Some(Guarded::Record(required)) => {
+                let Some(record) = record else {
+                    // A permitted result for a deleted record has a key but no record or data.
+                    let key = key_string(target.clone()).or_abort(404)?;
+                    return required.require_direct(self.user, None, Some(&key)).await;
+                };
+                let action = self
+                    .resource
+                    .actions
+                    .definition(self.action)
+                    .or_abort(404)?;
+                required
+                    .direct_record(action, self.resource, self.user, record, input)
+                    .await
+            }
+            Some(Guarded::Recordless(required)) => {
+                required.require_direct(self.user, None, None).await
+            }
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn read(&self, fingerprint: Option<&str>) -> laravel::Result<ActionReceipt> {
         let stored = table()
             .filter(col("request_key").eq(&self.request_key))
@@ -899,6 +1002,12 @@ impl<'a, A: Sync, M: Model + Serialize> Attempt<'a, A, M> {
             return Err(laravel::abort(404));
         }
         let record = self.authorize(&identity.target, None).await?;
+        if let (Some(required), Some(id)) = (&self.approval, identity.approval.as_deref()) {
+            Box::pin(required.check(self.resource, self.user, id, record.as_ref(), None)).await?;
+        } else if fingerprint.is_none() && self.approval.is_some() {
+            self.check_direct(&identity.target, record.as_ref(), &Data::new())
+                .await?;
+        }
         let mut data = Data::new();
         if identity.target.is_null() {
             data = serde_json::from_str(stored.data.as_deref().unwrap_or("{}"))?;
@@ -938,13 +1047,14 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input, R> ActionHandle<F, ((A,
         request_id: &'a str,
     ) -> laravel::Result<Attempt<'a, A, M>> {
         self.require(resource)?;
-        Attempt::new(
+        Ok(Attempt::new(
             resource,
             user,
             Target::Record(self.guard()?),
             self.action.name(),
             request_id,
-        )
+        )?
+        .with_approval(self.action.approval()?.map(Guarded::Record), None, None))
     }
 
     /// Reads the original result without running the handler or UI hooks.
@@ -960,13 +1070,30 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input, R> ActionHandle<F, ((A,
         self.request(resource, user, request_id)?.read(None).await
     }
 
-    pub(super) fn bind_receipts(&self, resource: &Arc<Resource<M, A>>) -> Option<BoundReceipts> {
-        let guard = self.guard().ok()?;
-        Some(BoundReceipts::new(
+    pub(super) fn bind_receipts(
+        &self,
+        resource: &Arc<Resource<M, A>>,
+    ) -> laravel::Result<Option<BoundReceipts>> {
+        let Ok(guard) = self.guard() else {
+            return Ok(None);
+        };
+        Ok(Some(BoundReceipts::new(
             Arc::clone(resource),
             Target::Record(guard),
             self.action.name().to_owned(),
-        ))
+            self.action.approval()?.map(Guarded::Record),
+        )))
+    }
+
+    // A different read identifier would never match the round, so bind the original.
+    async fn approved_identifier(
+        &self,
+        resource: &Resource<M, A>,
+        approval: &ApprovalRequest<'_, A, M>,
+    ) -> laravel::Result<Option<String>> {
+        let required = self.required()?;
+        let rounds = required.review(resource).rounds()?;
+        Ok(rounds.snapshot(&approval.id).await?.read_identifier)
     }
 
     async fn execute_record(
@@ -983,15 +1110,64 @@ impl<F, A: Authenticatable, M: Model + Serialize, Input, R> ActionHandle<F, ((A,
             resource,
             user,
             identifier,
+            approval_id,
             ..
         } = request;
-        self.execute(request, Some(key.clone()), input, async |started| {
-            resource
-                .with_action_record(user, key, &self.action, identifier, async |model| {
-                    *started = true;
-                    run(model).await
-                })
-                .await
+        let approval = request
+            .approval
+            .clone()
+            .and_then(Guarded::record)
+            .zip(approval_id);
+        self.execute(request, Some(key.clone()), input.clone(), async |started| {
+            let handler = async |model| {
+                ensure_approved(&self.action)?;
+                *started = true;
+                run(model).await
+            };
+            let Some((required, id)) = approval else {
+                let run = resource.with_action_record(
+                    user,
+                    key,
+                    &self.action,
+                    identifier,
+                    async |model| {
+                        if let Some(required) = self.action.approval::<A, M>()? {
+                            required
+                                .direct_record(
+                                    &self.action,
+                                    resource,
+                                    user,
+                                    &model,
+                                    input.as_object().or_abort(422)?,
+                                )
+                                .await?;
+                            return approved(&self.action, handler(model)).await;
+                        }
+                        handler(model).await
+                    },
+                );
+                return Box::pin(run).await;
+            };
+            let input = input.as_object().cloned().or_abort(422)?;
+            let review = required.review(resource);
+            let snapshot = Snapshot::single(
+                key.to_string(),
+                input.clone(),
+                identifier.map(str::to_owned),
+            );
+            Box::pin(run_approved(
+                &self.action,
+                &review,
+                resource,
+                user,
+                key,
+                id,
+                snapshot,
+                async move |_| Ok((input, ())),
+                async |model, ()| handler(model).await,
+                direct_outcome,
+            ))
+            .await
         })
         .await
     }
@@ -1042,6 +1218,34 @@ where
         })
         .await
     }
+
+    /// Claims a request before running the handler with an approved request.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::attempt`] and `run_with_approval()`.
+    pub async fn attempt_with_approval(
+        &self,
+        resource: &Resource<M, A>,
+        user: &A,
+        key: M::Key,
+        input: I,
+        request_id: &str,
+        approval: &ApprovalRequest<'_, A, M>,
+    ) -> laravel::Result<ActionReceipt> {
+        let identifier = self.approved_identifier(resource, approval).await?;
+        let request = self
+            .request(resource, user, request_id)?
+            .with_identifier(identifier.as_deref())
+            .with_approval(
+                Some(Guarded::Record(self.required()?)),
+                Some(&approval.id),
+                None,
+            );
+        self.execute_record(request, key, serde_json::to_value(&input)?, async |model| {
+            (self.handler)(user, model, input).await
+        })
+        .await
+    }
 }
 
 impl<F, A: Authenticatable, M: Model + Serialize, R: 'static> ActionHandle<F, ((A, M), (), R)>
@@ -1086,6 +1290,33 @@ where
         })
         .await
     }
+
+    /// Claims a request before running the handler with an approved request.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::attempt`] and `run_with_approval()`.
+    pub async fn attempt_with_approval(
+        &self,
+        resource: &Resource<M, A>,
+        user: &A,
+        key: M::Key,
+        request_id: &str,
+        approval: &ApprovalRequest<'_, A, M>,
+    ) -> laravel::Result<ActionReceipt> {
+        let identifier = self.approved_identifier(resource, approval).await?;
+        let request = self
+            .request(resource, user, request_id)?
+            .with_identifier(identifier.as_deref())
+            .with_approval(
+                Some(Guarded::Record(self.required()?)),
+                Some(&approval.id),
+                None,
+            );
+        self.execute_record(request, key, Value::Object(Data::new()), async |model| {
+            (self.handler)(user, model).await
+        })
+        .await
+    }
 }
 
 impl<F, A: Authenticatable, Input, R> ActionHandle<F, ((A,), Input, R)> {
@@ -1096,13 +1327,56 @@ impl<F, A: Authenticatable, Input, R> ActionHandle<F, ((A,), Input, R)> {
         request_id: &'a str,
     ) -> laravel::Result<Attempt<'a, A, M>> {
         self.require(resource)?;
-        Attempt::new(
+        Ok(Attempt::new(
             resource,
             user,
             Target::Resource(self.guard()?),
             self.action.name(),
             request_id,
-        )
+        )?
+        .with_approval(
+            self.action.approval::<A, ()>()?.map(Guarded::Recordless),
+            None,
+            None,
+        ))
+    }
+
+    fn approved_request<'a, M: Model + Serialize>(
+        &'a self,
+        resource: &'a Resource<M, A>,
+        user: &'a A,
+        request_id: &'a str,
+        approval: &'a ApprovalRequest<'_, A>,
+    ) -> laravel::Result<Attempt<'a, A, M>> {
+        let required = self.action.required_approval::<A, ()>()?;
+        Ok(self.request(resource, user, request_id)?.with_approval(
+            Some(Guarded::Recordless(required)),
+            Some(&approval.id),
+            None,
+        ))
+    }
+
+    // The claim committed first, so the approved write starts outside a transaction.
+    async fn run_approved_on<M: Model, T: 'static>(
+        &self,
+        resource: &Resource<M, A>,
+        user: &A,
+        approval: &ApprovalRequest<'_, A>,
+        snapshot: Snapshot,
+        run: impl Future<Output = laravel::Result<T>>,
+    ) -> laravel::Result<T> {
+        let required = self.action.required_approval::<A, ()>()?;
+        let review = required.recordless(Some(resource));
+        let run = run_approved_recordless(
+            &self.action,
+            &review,
+            user,
+            &approval.id,
+            snapshot,
+            run,
+            direct_outcome,
+        );
+        Box::pin(run).await
     }
 
     /// Reads the original result of a resource action without a target record.
@@ -1135,15 +1409,41 @@ where
         request_id: &str,
     ) -> laravel::Result<ActionReceipt> {
         let request = self.request(resource, user, request_id)?;
-        self.execute(
-            request,
-            None,
-            serde_json::to_value(&input)?,
-            async |started| {
+        let data = serde_json::to_value(&input)?;
+        self.execute(request, None, data, async |started| {
+            if let Some(required) = self.action.approval::<A, ()>()? {
+                required.require_direct(user, None, None).await?;
+            }
+            *started = true;
+            (self.handler)(user, input).await
+        })
+        .await
+    }
+
+    /// Claims a resource action with input before running it with an approved request.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::attempt`] and `run_with_approval()`.
+    pub async fn attempt_with_approval<M: Model + Serialize>(
+        &self,
+        resource: &Resource<M, A>,
+        user: &A,
+        input: I,
+        request_id: &str,
+        approval: &ApprovalRequest<'_, A>,
+    ) -> laravel::Result<ActionReceipt> {
+        let data = serde_json::to_value(&input)?;
+        let snapshot = Snapshot::recordless(data.as_object().cloned().or_abort(422)?);
+        let request = self.approved_request(resource, user, request_id, approval)?;
+        self.execute(request, None, data, async |started| {
+            let run = async {
+                ensure_approved(&self.action)?;
                 *started = true;
                 (self.handler)(user, input).await
-            },
-        )
+            };
+            self.run_approved_on(resource, user, approval, snapshot, run)
+                .await
+        })
         .await
     }
 }
@@ -1164,8 +1464,36 @@ where
     ) -> laravel::Result<ActionReceipt> {
         let request = self.request(resource, user, request_id)?;
         self.execute(request, None, Value::Object(Data::new()), async |started| {
+            if let Some(required) = self.action.approval::<A, ()>()? {
+                required.require_direct(user, None, None).await?;
+            }
             *started = true;
             (self.handler)(user).await
+        })
+        .await
+    }
+
+    /// Claims a resource action without input before running it with an approved request.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::attempt`] and `run_with_approval()`.
+    pub async fn attempt_with_approval<M: Model + Serialize>(
+        &self,
+        resource: &Resource<M, A>,
+        user: &A,
+        request_id: &str,
+        approval: &ApprovalRequest<'_, A>,
+    ) -> laravel::Result<ActionReceipt> {
+        let snapshot = Snapshot::recordless(Data::new());
+        let request = self.approved_request(resource, user, request_id, approval)?;
+        self.execute(request, None, Value::Object(Data::new()), async |started| {
+            let run = async {
+                ensure_approved(&self.action)?;
+                *started = true;
+                (self.handler)(user).await
+            };
+            self.run_approved_on(resource, user, approval, snapshot, run)
+                .await
         })
         .await
     }
@@ -1177,6 +1505,7 @@ type Begin = Arc<dyn for<'a> Fn(&'a Context, &'a Data, bool) -> BoxFuture<'a, Cl
 pub(super) struct BoundReceipts {
     pub(super) begin: Begin,
     pub(super) result: Method,
+    approval: bool,
 }
 
 impl BoundReceipts {
@@ -1242,7 +1571,14 @@ impl BoundReceipts {
                 let started = lock(&receipt).handler_started;
                 let outcome = match &result {
                     Ok(_) => "success",
-                    Err(error) if !started && error.is::<InvalidInput>() => "failure",
+                    // Nothing ran when the input or the approval refused the attempt.
+                    Err(error)
+                        if !started
+                            && (error.is::<InvalidInput>()
+                                || (receipts.approval && !error.is::<ActionStop>())) =>
+                    {
+                        "failure"
+                    }
                     Err(error) => match error.downcast_ref::<ActionStop>() {
                         Some(ActionStop::Halt(_) | ActionStop::Cancel) if started => {
                             return result.map_err(uncertain);
@@ -1271,8 +1607,10 @@ impl BoundReceipts {
         resource: Arc<Resource<M, A>>,
         guard: Target<A, M>,
         name: String,
+        approval: Option<Guarded<A, M>>,
     ) -> Self {
-        let binding = Arc::new((resource, guard, name));
+        let approval_required = approval.is_some();
+        let binding = Arc::new((resource, guard, name, approval));
         let reader = Arc::clone(&binding);
         let result = Method::new(move |context, arguments: Data| {
             let binding = Arc::clone(&reader);
@@ -1283,6 +1621,7 @@ impl BoundReceipts {
                     .and_then(Value::as_str)
                     .or_abort(422)?;
                 Attempt::new(&binding.0, &user, binding.1.clone(), &binding.2, id)?
+                    .with_approval(binding.3.clone(), None, None)
                     .read(None)
                     .await
             }
@@ -1300,12 +1639,17 @@ impl BoundReceipts {
                 } else {
                     None
                 };
+                let approval = context
+                    .arguments()
+                    .get("approvalId")
+                    .and_then(Value::as_str);
                 if !retryable {
                     let owner = Arc::clone(&binding);
                     return Ok(Claim::New(Pending::checking_freshness(
                         &binding.0.slug,
                         &binding.2,
                         &serde_json::to_value(key)?,
+                        approval,
                         Box::new(move || owner.1.scope(&owner.0, &user)),
                     )));
                 }
@@ -1321,11 +1665,16 @@ impl BoundReceipts {
                             .get("readIdentifier")
                             .map(|value| value.as_str().unwrap_or_default()),
                     )
+                    .with_approval(binding.3.clone(), approval, None)
                     .claim(key, Value::Object(data.clone()))
                     .await
             })
         });
-        Self { begin, result }
+        Self {
+            begin,
+            result,
+            approval: approval_required,
+        }
     }
 }
 

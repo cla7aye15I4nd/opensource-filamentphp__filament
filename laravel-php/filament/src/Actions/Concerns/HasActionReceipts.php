@@ -5,6 +5,8 @@ namespace Filament\Actions\Concerns;
 use Closure;
 use Filament\Actions\ActionReceipt;
 use Filament\Actions\ActionReceipts;
+use Filament\Actions\ApprovalConflict;
+use Filament\Actions\ApprovalRequest;
 use Filament\Actions\StaleRecord;
 use Filament\Context;
 use Filament\Resources\Api;
@@ -15,7 +17,7 @@ use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Auth;
 use LogicException;
-use ReflectionMethod;
+use Throwable;
 
 trait HasActionReceipts
 {
@@ -84,36 +86,32 @@ trait HasActionReceipts
         }
     }
 
-    private function pageReceiptKey(Context $context): int | string | null
+    private function pageActionKey(Context $context): int | string | null
     {
-        $model = $this->receiptResource()->getModel();
-        $handler = $this->handler ?? throw new LogicException('Missing action handler.');
+        $model = $this->resource?->getModel();
 
-        foreach (new ReflectionMethod($handler, '__invoke')->getParameters() as $parameter) {
-            if (! $this->isRecordParameter($parameter)) {
-                continue;
-            }
-
-            $subject = $context->getSubject();
-            $key = $subject instanceof $model && $subject->exists ? $subject->getKey() : null;
-
-            if (! is_int($key) && ! is_string($key)) {
-                abort(404);
-            }
-
-            return $key;
+        if ($model === null || ! $this->hasRecordParameter()) {
+            return null;
         }
 
-        return null;
+        $subject = $context->getSubject();
+        $key = $subject instanceof $model && $subject->exists ? $subject->getKey() : null;
+
+        if (! is_int($key) && ! is_string($key)) {
+            abort(404);
+        }
+
+        return $key;
     }
 
     /** @param array<array-key, mixed> $data */
-    public function attempt(int | string | null $key, array $data, string $requestId, ?string $readIdentifier = null): ActionReceipt
+    public function attempt(int | string | null $key, array $data, string $requestId, ?string $readIdentifier = null, ?ApprovalRequest $approval = null): ActionReceipt
     {
-        [$receipt, $fresh] = $this->claimReceipt($key, $data, $requestId, $readIdentifier);
+        [$receipt, $fresh] = $this->claimReceipt($key, $data, $requestId, $readIdentifier, approvalId: $approval?->id);
 
         if ($fresh) {
             $started = false;
+            $reportedOutcome = null;
             $run = static function (self $action) use ($key, $data, $receipt, &$started): mixed {
                 $started = true;
 
@@ -121,18 +119,21 @@ trait HasActionReceipts
             };
 
             try {
-                $result = $this->requiresRecordLock || $this->requiresReadIdentifier || $readIdentifier !== null
-                    ? $this->withCurrentRecord($key, null, $readIdentifier, $run)
-                    : $run($this);
-            } catch (StaleRecord $exception) {
-                if (! $started) {
+                $result = match (true) {
+                    $this->approval !== null => $this->runApproved($key, $data, $readIdentifier, $approval?->id, $run, reportedOutcome: $reportedOutcome),
+                    $this->requiresRecordLock || $this->requiresReadIdentifier || $readIdentifier !== null => $this->withCurrentRecord($key, null, $readIdentifier, $run),
+                    default => $run($this),
+                };
+            } catch (Throwable $exception) {
+                // Nothing ran when the approval or the record check refused the attempt.
+                if (! $started && ($exception instanceof StaleRecord || $this->approval !== null)) {
                     app(ActionReceipts::class)->settle($receipt->id, 'failure');
                 }
 
                 throw $exception;
             }
 
-            $this->finishReceipt($receipt, $result);
+            $this->finishReceipt($receipt, $result, $reportedOutcome ?? 'success');
         }
 
         return $this->result($requestId);
@@ -140,9 +141,10 @@ trait HasActionReceipts
 
     /**
      * @param  array<array-key, mixed>  $data
+     * @param  array<array-key, mixed> | null  $mapped
      * @return array{ActionReceipt, bool}
      */
-    private function claimReceipt(int | string | null $key, array $data, string $requestId, ?string $readIdentifier, bool $api = false): array
+    private function claimReceipt(int | string | null $key, array $data, string $requestId, ?string $readIdentifier, bool $api = false, ?string $approvalId = null, ?array $mapped = null): array
     {
         if (! $this->isRetryable()) {
             throw new LogicException('This action does not support safe retries.');
@@ -153,6 +155,26 @@ trait HasActionReceipts
         $identity['target'] = $key === null ? null : (string) $key;
         $receipts = app(ActionReceipts::class);
         $record = $this->authorizeReceipt($resource, $key, $requestId, $data);
+
+        $approval = $this->getApproval();
+
+        if ($approval !== null && $approvalId === null) {
+            throw_unless($approval->canRunDirectly($record, $key), ApprovalConflict::class, 'Request approval before running this action.');
+        } elseif ($approval !== null) {
+            throw_if($approval->isAppliedByReviewer(), ApprovalConflict::class, 'Review and apply these changes together.');
+            // The round keeps the record version the requester saw, so callers don't have to repeat it.
+            $readIdentifier ??= $approval->rounds()->snapshot($approvalId)['readIdentifier'];
+            $approval->rounds()->check($approvalId, $approval->snapshot($key, $mapped ?? $data, $readIdentifier), record: $record);
+            $approval->authorizeRequest($record, $key, $mapped ?? $data);
+            $identity['approval'] = $approvalId;
+
+            // A used approval can only replay an existing attempt.
+            if ($approval->rounds()->get($approvalId)->outcome !== null && rescue(static fn (): array => $receipts->find($identity['scope'], $requestId), report: false) === null) {
+                throw new ApprovalConflict('This approval is no longer available.');
+            }
+        } else {
+            abort_if($approvalId !== null, 409);
+        }
 
         if ($key !== null && $record === null) {
             [$existing] = $receipts->find($identity['scope'], $requestId);
@@ -211,6 +233,17 @@ trait HasActionReceipts
         }
 
         $record = $this->authorizeReceipt($resource, $key, $requestId, null);
+
+        $approval = $this->getApproval();
+
+        if ($approval !== null && ! is_string($stored['approval'] ?? null)) {
+            abort_unless($approval->canRunDirectly($record, $key), 403);
+        } elseif ($approval !== null) {
+            $rounds = $approval->rounds();
+            $rounds->check($stored['approval'], record: $record);
+            $approval->authorizeRequest($record, $key, $rounds->snapshot($stored['approval'])['input']);
+        }
+
         $data = $receipt->data;
 
         if (($key !== null) || ($api !== null)) {
@@ -265,6 +298,14 @@ trait HasActionReceipts
 
         $query->useWritePdo();
         $record = $key === null ? null : $query->whereKey($key)->first();
+
+        if ($this->approval !== null) {
+            $resource->authorizeViewAny();
+
+            if ($record !== null) {
+                $resource->authorizeView($record);
+            }
+        }
         $decision = app()->call($this->authorizeResultUsing ?? throw new AuthorizationException, [
             'user' => Context::currentUser(),
             'record' => $record,

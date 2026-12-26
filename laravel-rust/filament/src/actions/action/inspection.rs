@@ -31,6 +31,16 @@ impl Action {
         let mut facts = Map::new();
         facts.insert("handler".to_owned(), self.handler_fact());
         let retries = if self.retryable { fixed(true) } else { none() };
+        let approval = match &self.approval {
+            None => none(),
+            Some(rule) if rule.direct => dynamic("authorize_direct_run_using() callback", None),
+            Some(_) => fixed(true),
+        };
+        if let Some(rule) = &self.approval
+            && !rule.shared_panels.is_empty()
+        {
+            facts.insert("approvalPanels".to_owned(), json!(rule.shared_panels));
+        }
 
         if let Some(Value::Object(mut ui)) = ui {
             ui.insert("authorize".to_owned(), self.authorize_fact(inspector).await);
@@ -51,6 +61,7 @@ impl Action {
                 "confirmation".to_owned(),
                 self.confirmation_fact(inspector).await,
             );
+            ui.insert("approval".to_owned(), approval.clone());
             ui.insert(
                 "rateLimit".to_owned(),
                 self.lifecycle
@@ -91,6 +102,7 @@ impl Action {
             api.insert("hidden".to_owned(), none());
             api.insert("disabled".to_owned(), none());
             api.insert("confirmation".to_owned(), none());
+            api.insert("approval".to_owned(), approval);
             api.insert("rateLimit".to_owned(), none());
             api.insert(
                 "readIdentifier".to_owned(),

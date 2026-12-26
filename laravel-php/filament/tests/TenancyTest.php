@@ -4,6 +4,8 @@ namespace Filament\Tests\Tenancy;
 
 use Closure;
 use Filament\Actions\Action;
+use Filament\Actions\Approval;
+use Filament\Actions\Approvals;
 use Filament\Actions\DeleteAction;
 use Filament\Context;
 use Filament\Facades\FilamentHistory;
@@ -424,6 +426,37 @@ it('runs bulk actions within the tenant or the explicitly shared catalogue', fun
 
         expect(DB::table('projects')->orderBy('id')->pluck('marked')->all())->toBe($expected);
     }
+});
+
+it('keeps approval requests in the tenant that made them, even for a shared record', function (): void {
+    (require __DIR__ . '/../database/migrations/2026_12_22_000000_create_filament_approval_rounds_table.php')->up();
+    DB::statement('create table projects (id integer primary key, organization_id integer, sponsor_id integer, marked integer default 0)');
+    DB::table('projects')->insert($this->tenancy['projects']);
+    $project = static fn (): Project => Project::findOrFail(12);
+    $catalogue = Resource::make(Project::class)->slug('catalogue')->scopeToTenant(false)->actions([
+        Action::make('mark')->requiresApproval(Approval::make()
+            ->authorizeRequestUsing(static fn (): bool => true)
+            ->authorizeDecisionUsing(static fn (): bool => true))->schema([TextInput::make('note')])->action(MarkProject::class),
+    ]);
+    Panel::make('app')->tenant(Organization::class, 'slug')->resources([$catalogue])
+        ->pages([Page::make('review')->content([
+            $catalogue->getAction('mark')->subject($project),
+            Timeline::make()->subject($project)->sources([Approvals::forRecord('catalogue')]),
+        ])])->register();
+    $url = fn (string $tenant): string => $this->get("/app/{$tenant}/review", ['X-Inertia' => 'true'])->assertOk()->json('props.page.methodsUrl');
+    $timeline = fn (string $tenant): array => $this->postJson($url($tenant), ['component' => 'timeline', 'method' => 'getTimeline'])->assertOk()->json('result.sources.0.entries');
+
+    $this->postJson($url('north'), ['component' => 'mark', 'method' => 'applySurface', 'arguments' => ['surface' => 'modal', 'key' => 'modal', 'mount' => (object) [], 'request' => [
+        'component' => 'form', 'method' => 'submit', 'state' => ['note' => 'Recount'], 'arguments' => (object) [],
+    ]]])->assertOk()->assertJsonPath('result.outcome', 'cancel');
+    $id = DB::table('filament_approval_rounds')->sole()->id;
+
+    expect($timeline('north'))->toHaveCount(1)->and($timeline('south'))->toBe([]);
+    $this->postJson($url('south'), ['component' => 'timeline', 'method' => 'approvals:decide', 'arguments' => ['id' => $id, 'decision' => 'approve']])->assertNotFound();
+    DB::table('filament_approval_rounds')->update(['decision' => 'approved']);
+    $this->postJson($url('south'), ['component' => 'timeline', 'method' => 'approvals:run', 'arguments' => ['id' => $id]])->assertNotFound();
+    expect(DB::table('projects')->where('id', 12)->value('marked'))->toBe(0)
+        ->and(DB::table('filament_approval_rounds')->sole()->outcome)->toBeNull();
 });
 
 it('scopes application queries by model and resource queries by their own relationship', function (): void {

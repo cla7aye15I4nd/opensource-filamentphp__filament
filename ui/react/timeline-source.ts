@@ -2,7 +2,6 @@ import type { ComponentType } from 'react'
 
 import type { TimelineEntry, TimelineSourcePage } from '../core/contract'
 import { DiscussionControls, DiscussionEntry } from './discussion'
-import { ProposalEntry } from './proposals'
 
 export interface TimelineSourceProps {
     component: string
@@ -28,8 +27,6 @@ timelineRenderers.set('discussion', {
     Controls: DiscussionControls,
     Entry: DiscussionEntry,
 })
-
-timelineRenderers.set('proposals', { Entry: ProposalEntry })
 
 export function timelineEntryUrl(
     component: string,

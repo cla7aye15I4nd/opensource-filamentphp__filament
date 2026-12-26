@@ -24,7 +24,7 @@ use std::fmt;
 #[cfg(feature = "database")]
 use std::{
     any::TypeId,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::IntoFuture,
     marker::PhantomData,
     pin::Pin,
@@ -713,6 +713,35 @@ impl<M: Model, A> Resource<M, A> {
             .collect())
     }
 
+    pub(crate) async fn review_values(
+        &self,
+        access: &A,
+        model: &M,
+        published: &Value,
+    ) -> laravel::Result<Map<String, Value>> {
+        let fields = Attributes::record_fields(self.readable_attributes(), access, None)?;
+        let mut values = published_values(model, &fields, published)?;
+        SelectedField::hide_denied(&fields, model, &mut values).await?;
+        Ok(values)
+    }
+
+    // The declared attribute names, and those the caller may read.
+    pub(crate) fn attribute_access(
+        &self,
+        access: &A,
+    ) -> laravel::Result<(BTreeSet<String>, BTreeSet<String>)> {
+        Attributes::access::<M>(self.readable_attributes().0, access)
+    }
+
+    pub(crate) async fn denied_attributes(
+        &self,
+        access: &A,
+        model: &M,
+    ) -> laravel::Result<BTreeSet<&'static str>> {
+        let fields = Attributes::record_fields(self.readable_attributes(), access, None)?;
+        SelectedField::denied(&fields, Some(model)).await
+    }
+
     /// Configures the default list, whose settings named lists inherit.
     #[must_use]
     pub fn list(mut self, list: RecordList<A>) -> Self {
@@ -1197,25 +1226,37 @@ fn project<M: Model + Serialize>(
     fields: &[SelectedField<M>],
 ) -> laravel::Result<Record<M::Key>> {
     let key = M::META.key.get(model).clone();
-    let mut attributes = Map::new();
-    if !fields.is_empty() {
+    let attributes = if fields.is_empty() {
+        Map::new()
+    } else {
         // Serde may skip a field or rename a different one to its name. Only return the
         // selected model column's own value, and only when the model also publishes it.
         let published = serde_json::to_value(model.__without_relations())?;
-        for field in fields.iter().map(|field| field.column) {
-            if let Some(value) = published.get(field.field) {
-                let native = attribute_value((field.value)(model))?;
-                if native == *value {
-                    attributes.insert(field.field.to_owned(), native);
-                }
-            }
-        }
-    }
+        published_values(model, fields, &published)?
+    };
     Ok(Record {
         key,
         attributes,
         read_identifier: None,
     })
+}
+
+#[cfg(feature = "database")]
+fn published_values<M: Model>(
+    model: &M,
+    fields: &[SelectedField<M>],
+    published: &Value,
+) -> laravel::Result<Map<String, Value>> {
+    let mut attributes = Map::new();
+    for field in fields.iter().map(|field| field.column) {
+        if let Some(value) = published.get(field.field) {
+            let native = attribute_value((field.value)(model))?;
+            if native == *value {
+                attributes.insert(field.field.to_owned(), native);
+            }
+        }
+    }
+    Ok(attributes)
 }
 
 #[cfg(feature = "database")]

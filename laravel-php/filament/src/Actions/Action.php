@@ -5,19 +5,14 @@ namespace Filament\Actions;
 use ArrayObject;
 use Closure;
 use Filament\Actions\Concerns\HasActionReceipts;
+use Filament\Actions\Concerns\RequiresApproval;
 use Filament\Actions\Concerns\RunsActions;
 use Filament\Actions\Concerns\RunsBulkActions;
-use Filament\Collaboration\Audience;
 use Filament\Context;
 use Filament\Expression;
 use Filament\Forms\Components\Field;
-use Filament\Forms\Components\Form;
 use Filament\Inspection;
 use Filament\Notifications\Notification;
-use Filament\Proposals\Operation as ProposalOperation;
-use Filament\Proposals\Proposals;
-use Filament\Proposals\ProposalStore;
-use Filament\Proposals\RecordProposals;
 use Filament\Resources\RecordSelection;
 use Filament\Resources\Resource;
 use Filament\Schema;
@@ -32,9 +27,7 @@ use Illuminate\Contracts\Container\ContextualAttribute;
 use Illuminate\Contracts\Support\Htmlable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Reflector;
-use Illuminate\Validation\ValidationException;
 use LogicException;
 use ReflectionAttribute;
 use ReflectionMethod;
@@ -44,6 +37,7 @@ use Throwable;
 class Action extends ActionTrigger
 {
     use HasActionReceipts;
+    use RequiresApproval;
     use RunsActions;
     use RunsBulkActions;
 
@@ -90,8 +84,6 @@ class Action extends ActionTrigger
     protected ?Resource $resource = null;
 
     protected ?ActionApi $api = null;
-
-    protected ?Proposals $proposals = null;
 
     protected bool $requiresReadIdentifier = false;
 
@@ -223,6 +215,11 @@ class Action extends ActionTrigger
         return $this->option('successRedirectUrl', $url);
     }
 
+    protected function getDefaultSuccessRedirectUrl(Context $context): ?string
+    {
+        return null;
+    }
+
     public function failureRedirectUrl(string | Expression | Closure | null $url): static
     {
         return $this->option('failureRedirectUrl', $url);
@@ -339,7 +336,16 @@ class Action extends ActionTrigger
 
         $modal = $this->configuredModal();
 
-        if ($this->actionSchema !== null) {
+        if ($this->approval?->isAppliedByReviewer()) {
+            $modal = $modal->lazy()
+                ->applyUsing('form', static fn (mixed $result): mixed => $result)
+                ->schema(function (Context $context): array {
+                    $record = $this->resolveHandlerRecord(null, $context);
+                    $approval = $this->getApproval() ?? abort(404);
+
+                    return [$approval->editForm($record)->submitUsing(fn (array $data): mixed => $this->execute($context, $context->getArguments(), $data))];
+                });
+        } elseif ($this->actionSchema !== null) {
             if ($this->hasOperation() && ! $this->action?->isWriting()) {
                 throw new LogicException('An action form requires a writing action.');
             }
@@ -351,6 +357,22 @@ class Action extends ActionTrigger
             );
         } elseif ($this->hasOperation()) {
             $modal = $modal->withOperation();
+        }
+
+        if ($this->approval !== null) {
+            $modal = $modal->withDefaultSubmitActionLabel(function (Context $context, string $default): string {
+                $approval = $this->getApproval();
+
+                if (! $approval?->hasDirectRunAuthorization()) {
+                    return 'Request approval';
+                }
+
+                $key = $this->pageActionKey($context);
+
+                return $approval->canRunDirectly($key === null ? null : $this->resolveHandlerRecord(null, $context), $key)
+                    ? $default
+                    : 'Request approval';
+            });
         }
 
         $label = $this->label;
@@ -456,13 +478,12 @@ class Action extends ActionTrigger
 
     private function clearOperation(): void
     {
-        if ($this->isRetryable || $this->authorizeResultUsing !== null) {
+        if ($this->isRetryable || $this->authorizeResultUsing !== null || $this->approval !== null) {
             $this->ensureReceiptConfigurable();
         }
 
         if ($this->ensureRegistered !== null && $this->handler !== null) {
             $this->api = null;
-            $this->proposals = null;
         }
 
         $this->handler = null;
@@ -481,125 +502,22 @@ class Action extends ActionTrigger
         $this->resource = $resource;
         $this->registeredName = $this->getKey();
 
-        if (($proposals = $this->proposals) !== null) {
+        // An approved request runs outside the page that requested it.
+        if ($this->approval !== null && $this->handler === null) {
+            throw new LogicException("Action [{$this->key}] needs a handler class to require approval.");
+        }
+
+        if ($this->approval?->isAppliedByReviewer()) {
             $this->ensureRecordHandler();
-            $proposals->fields($this->actionSchema);
+            $this->reviewFields();
 
             if ($this->requiresReadIdentifier) {
                 // Applying compares the locked record with the reviewed values instead.
-                throw new LogicException('An action with proposals can\'t require a read identifier.');
+                throw new LogicException('A reviewer-applied action can\'t require a read identifier.');
             }
         }
 
         return $this;
-    }
-
-    public function proposals(Proposals $proposals): static
-    {
-        if ($this->ensureRegistered !== null) {
-            throw new LogicException('Configure proposals before registering the action.');
-        }
-
-        $this->proposals = clone $proposals;
-
-        return $this;
-    }
-
-    public function getProposals(): ?Proposals
-    {
-        return $this->proposals === null ? null : clone $this->proposals;
-    }
-
-    /**
-     * @return array<string, Field>
-     *
-     * @internal
-     */
-    public function getProposalFields(): array
-    {
-        return $this->proposals?->fields($this->actionSchema) ?? [];
-    }
-
-    /** Store the submitted changes as a proposal instead of running the action. */
-    public function suggest(): static
-    {
-        if ($this->proposals === null || $this->resource === null) {
-            throw new LogicException('Call `suggest()` on a registered resource action with `proposals()`.');
-        }
-
-        $proposals = $this->proposals;
-        $resource = $this->resource;
-        $fields = $proposals->fields($this->actionSchema);
-        $copy = clone $this;
-        $copy->label('Suggest changes');
-        // The action and its suggestion can share a schema.
-        $copy->key($this->getKey() . 'Suggestion');
-        // Reload the page so its timeline shows the new suggestion.
-        $copy->options['successRedirectUrl'] ??= static fn (Context $context): string => $context->request->url();
-        $copy->isRetryable = false;
-        $copy->requiresRecordLock = false;
-        $copy->requiresReadIdentifier = false;
-        $copy->usesDatabaseTransaction = false;
-        $copy->before = null;
-        $copy->after = null;
-        $copy->actionSchema = null;
-        $copy->fillForm = null;
-        $copy->action = null;
-        // Suggesting never inherits permission to run the action.
-        $copy->authorization = static function (Context $context) use ($copy, $proposals): bool {
-            try {
-                $record = $copy->resolveHandlerRecord(null, $context);
-            } catch (ModelNotFoundException) {
-                return false;
-            }
-
-            // The form shows every proposal attribute's saved value.
-            return $copy->resource?->canView($record) === true && $proposals->canReadAll($record) && $proposals->getAuthorizationResponse($context, ProposalOperation::Suggest, $record)->allowed();
-        };
-        $copy->modal(Modal::make()
-            ->submitActionLabel('Send suggestion')
-            ->lazy()
-            ->applyUsing('suggestion', static fn (): null => null)
-            ->schema(static function (Context $context) use ($copy, $proposals, $resource, $fields): array {
-                $record = $copy->resolveHandlerRecord(null, $context);
-                abort_unless($resource->canView($record) && $proposals->canReadAll($record), 404);
-                $proposals->getAuthorizationResponse($context, ProposalOperation::Suggest, $record)->authorize();
-                $store = ProposalStore::forRecord($context, $resource, $record) ?? abort(404);
-                $names = array_keys($fields);
-
-                // A protected form reviews saves made while it's open, so a suggestion can't revert them.
-                return [Form::make('suggestion')
-                    ->subject(static fn (): Model => $copy->resolveHandlerRecord(null, $context))
-                    ->subjectKey('proposals.' . $store->scope)
-                    ->fillUsing(static fn (Model $subject): array => RecordProposals::values($subject, $names))
-                    ->protectAgainstConflicts()
-                    ->schema(array_map(static fn (Field $field): Field => clone $field, array_values($fields)))
-                    ->submitAction(false)
-                    ->submitUsing(static function (Context $context, Model $subject, array $data) use ($copy, $proposals, $resource, $store, $names): void {
-                        abort_unless($resource->canView($subject) && $proposals->canReadAll($subject), 404);
-                        $proposals->getAuthorizationResponse($context, ProposalOperation::Suggest, $subject)->authorize();
-                        $original = RecordProposals::values($subject, $names);
-                        $changes = [];
-
-                        foreach ($names as $name) {
-                            // Submitted values can differ in type from the model's, such as `'89'` and `89`.
-                            if (array_key_exists($name, $data) && $data[$name] != $original[$name]) {
-                                $changes[$name] = $data[$name];
-                            }
-                        }
-
-                        if ($changes === []) {
-                            throw ValidationException::withMessages([$names[0] => 'Change at least one value to suggest.']);
-                        }
-
-                        $user = Context::currentUser() ?? throw new AuthenticationException;
-                        $store->create((string) $copy->registeredName, Audience::identity($user), $original, $changes);
-
-                        Notification::make()->title('Suggestion sent')->success()->send();
-                    })];
-            }));
-
-        return $copy;
     }
 
     /** @param bool | ActionApi | (Closure(ActionApi): (ActionApi | null | void)) $api */
@@ -694,9 +612,7 @@ class Action extends ActionTrigger
             throw new LogicException('A record action needs a shared resource handler.');
         }
 
-        $parameters = new ReflectionMethod($this->handler, '__invoke')->getParameters();
-
-        if (! array_any($parameters, $this->isRecordParameter(...))) {
+        if (! $this->hasRecordParameter()) {
             throw new LogicException('A record action requires a handler that accepts the resource record.');
         }
 
@@ -710,37 +626,43 @@ class Action extends ActionTrigger
      *
      * @internal
      */
-    public function runForApi(Context $context, int | string $key, array $input, ?string $identifier, ?string $requestId = null): mixed
+    public function runForApi(Context $context, int | string $key, array $input, ?string $identifier, ?string $requestId = null, ?string $approvalId = null, bool &$started = false): mixed
     {
+        $started = false;
         $this->ensureRegistered?->__invoke($context);
         $api = $this->api ?? abort(404);
         abort_if($this->isRetryable() !== ($requestId !== null), 400);
         $receipt = null;
 
+        throw_if($this->approval !== null && $approvalId === null && ! $this->approval->hasDirectRunAuthorization(), ApprovalConflict::class, 'Request approval before running this action.');
+        abort_if($this->approval === null && $approvalId !== null, 409);
+        $approved = $approvalId === null ? null : $this->getApproval()?->rounds()->snapshot($approvalId)['input'];
+
         if ($requestId !== null) {
-            [$receipt, $fresh] = $this->claimReceipt($key, $input, $requestId, $identifier, api: true);
+            [$receipt, $fresh] = $this->claimReceipt($key, $input, $requestId, $identifier, api: true, approvalId: $approvalId, mapped: $approved);
 
             if (! $fresh) {
                 return null;
             }
         }
 
-        $started = false;
-
         try {
-            $result = $this->withCurrentRecord($key, null, $identifier, static function (Action $action, Model $record) use ($context, $key, $input, $api, $receipt, &$started): mixed {
-                $data = $api->validateInput($context, $action, $record, $action->actionSchema, $input);
+            $map = static fn (Action $action, Model $record): mixed => $api->validateInput($context, $action, $record, $action->actionSchema, $input);
+            $run = static function (Action $action, mixed $data) use ($key, $receipt, &$started): mixed {
                 $started = true;
 
                 return $action->invokeHandler($key, $data, null, $receipt);
-            });
+            };
+            $result = $this->approval === null
+                ? $this->withCurrentRecord($key, null, $identifier, static fn (Action $action, Model $record): mixed => $run($action, $map($action, $record)))
+                : $this->runApproved($key, $approved ?? $input, $identifier, $approvalId, $run, $map);
 
             if ($receipt === null) {
                 return $result;
             }
 
             if (! ($result instanceof ActionReceipt && $result->outcome === 'accepted')) {
-                $this->finishReceipt($receipt, $result, $this->apiResult($context, $result)['outcome']);
+                $this->finishReceipt($receipt, $result, $this->apiResult($context, $result, $approvalId)['outcome']);
             }
         } catch (Throwable $exception) {
             if ($receipt === null) {
@@ -764,13 +686,18 @@ class Action extends ActionTrigger
      *
      * @internal
      */
-    public function apiResult(Context $context, mixed $result): array
+    public function apiResult(Context $context, mixed $result, ?string $approvalId = null): array
     {
         $action = clone $this;
         $data = $this->api?->result($context, $action, $result);
+        $outcome = $action->feedback->outcome ?? 'success';
+
+        if ($approvalId !== null) {
+            $this->getApproval()?->rounds()->finish($approvalId, $outcome);
+        }
 
         return [
-            'outcome' => $action->feedback->outcome ?? 'success',
+            'outcome' => $outcome,
             ...($action->feedback === null ? [] : ['message' => $action->feedback->getMessage()]),
             ...($data === null ? [] : ['result' => $data]),
         ];
@@ -816,8 +743,18 @@ class Action extends ActionTrigger
     public function getInspectionFacts(Inspection $inspection, ?array $ui, ?array $api): array
     {
         $facts = ['handler' => $this->inspectHandler()];
+
+        if ($this->approval?->getSharedPanels()) {
+            $facts['approvalPanels'] = $this->approval->getSharedPanels();
+        }
+
         $policy = $this->inspectPolicy($inspection);
         $retries = $this->isRetryable() ? Inspection::fixed(true) : Inspection::none();
+        $approval = match (true) {
+            $this->approval === null => Inspection::none(),
+            $this->approval->hasDirectRunAuthorization() => $inspection->dynamic('authorizeDirectRunUsing() callback'),
+            default => Inspection::fixed(true),
+        };
 
         if ($ui !== null) {
             $context = $inspection->context();
@@ -841,6 +778,7 @@ class Action extends ActionTrigger
                     $confirmation === true => Inspection::fixed('dialog'),
                     default => Inspection::none(),
                 },
+                'approval' => $approval,
                 'rateLimit' => match (true) {
                     $this->rateLimit instanceof Closure => $inspection->dynamic('rateLimit() callback', fn (): mixed => $this->evaluate($this->rateLimit, $context)),
                     $this->rateLimit === null => Inspection::none(),
@@ -873,6 +811,7 @@ class Action extends ActionTrigger
                 'hidden' => Inspection::none(),
                 'disabled' => Inspection::none(),
                 'confirmation' => Inspection::none(),
+                'approval' => $approval,
                 'rateLimit' => Inspection::none(),
                 'readIdentifier' => match (true) {
                     $this->requiresReadIdentifier => Inspection::fixed('required'),
@@ -953,9 +892,19 @@ class Action extends ActionTrigger
         }
     }
 
-    public function run(int | string | null $key = null, mixed $data = [], ?string $readIdentifier = null): mixed
+    public function run(int | string | null $key = null, mixed $data = [], ?string $readIdentifier = null, ?ApprovalRequest $approval = null): mixed
     {
         $this->ensureRegistered?->__invoke(null);
+
+        if ($this->approval !== null) {
+            if (! is_array($data)) {
+                abort(422);
+            }
+
+            return $this->runApproved($key, $data, $readIdentifier, $approval?->id, static fn (Action $action): mixed => $action->invokeApprovedHandler($key, $data));
+        }
+
+        abort_if($approval !== null, 409);
 
         if (! $this->requiresRecordLock && ! $this->requiresReadIdentifier && $readIdentifier === null) {
             $action = clone $this;
@@ -975,7 +924,7 @@ class Action extends ActionTrigger
 
         $result = $this->runInTransaction(function () use ($resource, $query, $key, $context, $identifier, $run, $selection): mixed {
             $check = $this->requiresReadIdentifier || $identifier !== null;
-            $record = $this->resolveHandlerRecord($key, $context, $query, $this->requiresRecordLock || $check || $selection !== null);
+            $record = $this->resolveHandlerRecord($key, $context, $query, $this->requiresRecordLock || $this->approval !== null || $check || $selection !== null);
 
             if ($check && ($identifier === null || ($current = $resource->getReadIdentifier($record)) === null || ! hash_equals($current, $identifier))) {
                 throw new StaleRecord('Refresh the record and review your changes before continuing.');
@@ -992,6 +941,11 @@ class Action extends ActionTrigger
         }
 
         return $result;
+    }
+
+    private function hasRecordParameter(): bool
+    {
+        return $this->handler !== null && array_any(new ReflectionMethod($this->handler, '__invoke')->getParameters(), $this->isRecordParameter(...));
     }
 
     private function isRecordParameter(ReflectionParameter $parameter): bool
@@ -1011,6 +965,8 @@ class Action extends ActionTrigger
 
     protected function invokeHandler(int | string | null $key, mixed $data, ?Context $context, ?ActionReceipt $receipt = null): mixed
     {
+        abort_if($this->approval !== null && ! $this->isApprovedRun, 409, 'Request approval before running this action.');
+
         if ($this->handler === null) {
             throw new LogicException("Action [{$this->key}] needs a handler class to run outside a page.");
         }
@@ -1100,6 +1056,10 @@ class Action extends ActionTrigger
 
             $resource = $this->receiptResource();
             $identity = $this->receiptIdentity($resource);
+
+            if ($this->approvalId !== null) {
+                $identity['approval'] = $this->approvalId;
+            }
             $identity['target'] = match (true) {
                 $record === null => null,
                 is_string($target), is_int($target) => (string) $target,

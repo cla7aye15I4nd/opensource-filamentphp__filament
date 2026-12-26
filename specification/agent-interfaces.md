@@ -30,7 +30,7 @@ Users need to know the limits of an answer without learning anything restricted.
 
 A buyer can ask an agent to check a supplier's catalogue for pricing errors and prepare corrections, then sign out for the day. Delegation starts with an explicit request. Keep the task, requester, and intended audience clear throughout. Leaving the page or resuming later doesn't expand the request. [Autonomous work](future-scope.md#ideas-still-under-consideration) remains outside the initial scope.
 
-The buyer can check progress, see what finished and what failed, and find outstanding questions. Results can include findings, [stored proposals](work-and-reviews.md#stored-proposals), and the outcomes of actions the agent ran.
+The buyer can check progress, see what finished and what failed, and find outstanding questions. Results can include findings, [corrections submitted for review](work-and-reviews.md#who-runs-the-action), and the outcomes of actions the agent ran.
 
 The agent can pause to ask whether the supplier quotes prices per item or per case. It can also wait for confirmation or review. Authorized users can respond through the [work inbox](work-and-reviews.md#work-inbox). Reassigning a question doesn't change who requested the work or widen its audience.
 
@@ -44,7 +44,7 @@ Users can ask to cancel a task. Show whether cancellation was merely requested o
 
 Users can ask for help with permitted form data or selected records and bring suggestions straight back into the page. For example, an editor can review, adjust, and confirm a suggested product description without copying it out of chat.
 
-Applying the suggestion [compares it with the current draft](collaboration.md#live-editing-guarantees). It preserves unrelated input and never silently overwrites edits made while the agent was working. It doesn't require a [stored proposal](work-and-reviews.md#stored-proposals) or save the record. Saving still goes through the usual validation, authorization, and application rules.
+Applying the suggestion [compares it with the current draft](collaboration.md#live-editing-guarantees). It preserves unrelated input and never silently overwrites edits made while the agent was working. It doesn't require an [approval request](work-and-reviews.md#approval-rounds) or save the record. Saving still goes through the usual validation, authorization, and application rules.
 
 On a table, users can review and apply suggested searches, filters, and sorting that the table supports. Changing the view must never silently expand the [selection for a bulk action](actions.md#bulk-action-selection).
 

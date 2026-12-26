@@ -29,7 +29,7 @@ impl Actor {
         Self::try_user(user).expect("a user needs a string or integer identifier")
     }
 
-    fn try_user<U: Authenticatable>(user: &U) -> Option<Self> {
+    pub(crate) fn try_user<U: Authenticatable>(user: &U) -> Option<Self> {
         let name = match serde_json::to_value(user.auth_id()) {
             Ok(Value::String(id)) if !id.trim().is_empty() => id,
             Ok(Value::Number(id)) if id.is_i64() || id.is_u64() => id.to_string(),
@@ -174,6 +174,20 @@ impl Change {
         change.performed_by = request
             .extension::<SignedIn>()
             .map(|SignedIn(actor)| actor.clone());
+        change.run(callback).await
+    }
+
+    /// Attributes an approved run to its user and round, unless the application started a change.
+    pub(crate) async fn approval<T>(
+        performer: Option<Actor>,
+        round: &str,
+        callback: impl AsyncFnOnce() -> T,
+    ) -> T {
+        if CURRENT.try_with(|_| ()).is_ok() {
+            return callback().await;
+        }
+        let mut change = Self::new("approval").group(round);
+        change.performed_by = performer;
         change.run(callback).await
     }
 

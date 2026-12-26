@@ -102,7 +102,7 @@ func (t *Timeline) ResolveDatabaseNotification(ctx *filament.Context, componentK
 	return resolver.ResolveDatabaseNotification(ctx, componentKey, sourceKey, reference)
 }
 
-// ProvidedSurfaces adds the surfaces its sources open, such as the review of a proposal.
+// ProvidedSurfaces adds the surfaces its sources open, such as approval review.
 func (t *Timeline) ProvidedSurfaces() (map[string]filament.Surface, error) {
 	surfaces := map[string]filament.Surface{}
 	for _, source := range t.sources {

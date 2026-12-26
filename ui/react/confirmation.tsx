@@ -1,5 +1,5 @@
 import { AlertDialogClose } from '@ui-sdk/react/alert-dialog'
-import type { ReactElement } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 
 import type { ModalProps } from '../core/contract'
 import { notifyError } from './action-effects'
@@ -16,6 +16,7 @@ export function Confirmation({
     confirmLabel,
     cancelLabel,
     trigger,
+    children,
     disabled = false,
     action,
     open,
@@ -25,6 +26,7 @@ export function Confirmation({
     cancelLabel: string
     color?: string
     trigger?: ReactElement
+    children?: ReactNode
     disabled?: boolean
     action: () => Promise<void>
     open?: boolean
@@ -41,6 +43,7 @@ export function Confirmation({
             trigger={trigger}
             disabled={disabled}
         >
+            {children}
             <AlertDialogClose
                 type="button"
                 value="confirm"

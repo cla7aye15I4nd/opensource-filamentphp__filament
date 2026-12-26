@@ -88,6 +88,8 @@ type formSettings struct {
 
 	// openedFrom holds the stored baseline and draft a protected form opens with.
 	openedFrom *[2]map[string]any
+	// A protected action form hands the reconciled values to its modal instead of saving them first.
+	submittedByAction bool
 }
 
 // Key replaces the key that addresses the form and, after it, the components

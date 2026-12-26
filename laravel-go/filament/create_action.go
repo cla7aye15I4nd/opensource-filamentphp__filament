@@ -279,9 +279,7 @@ func (a *ActionBase[Self]) createModal(modal *modalSettings) error {
 	}
 	button := any(a.self).(*Action)
 	modal.createAction = button
-	if modal.submitActionLabel == nil {
-		modal.submitActionLabel = fixed("Create")
-	}
+	modal.defaultSubmitActionLabel = "Create"
 	if another := button.GetCreateAnotherAction(); another != nil {
 		modal.extraFooterActions = append(slices.Clip(modal.extraFooterActions), another)
 	}

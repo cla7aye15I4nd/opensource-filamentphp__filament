@@ -5,11 +5,16 @@ use std::sync::Arc;
 use laravel::OrAbort;
 use laravel::http::{IntoResponse, Json, Response, header};
 use laravel::model::Model;
+use laravel::str::Uuid;
 use laravel::validation::InvalidInput;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use super::approval::{
+    ApprovalConflict, Guarded, Snapshot, direct_outcome, ensure_approved, request_approval_first,
+    run_approved,
+};
 use super::handle::UiHandler;
 use super::receipts::{Attempt, Claim, Pending, Target, settle, valid_id};
 use super::{Action, ActionHandle, ActionReceipt, ActionReceipts};
@@ -255,12 +260,9 @@ impl<I, R> ActionApi<I, R> {
             .map_err(|_| InvalidInput::new().with("", "Invalid action input.").into())
     }
 
-    fn respond(&self, context: &Context, result: laravel::Result<R>) -> laravel::Result<Response> {
+    fn respond(&self, result: laravel::Result<Value>) -> laravel::Result<Response> {
         match result {
-            // Projection errors can follow a commit, even if the mapper returned InvalidInput.
-            Ok(result) => Ok(self
-                .project(context, &result)
-                .map_or_else(unknown, |meta| response(200, json!({"meta":meta})))),
+            Ok(meta) => Ok(response(200, json!({"meta":meta}))),
             Err(error) if error.is::<StaleRecord>() => Ok(response(
                 409,
                 json!({
@@ -295,7 +297,7 @@ impl<I, R> ActionApi<I, R> {
 
     async fn settle_result(
         &self,
-        context: &Context,
+        meta: Value,
         action: &Action,
         id: &str,
         result: R,
@@ -304,7 +306,6 @@ impl<I, R> ActionApi<I, R> {
         R: 'static,
     {
         // The API mapper can report feedback, but only the receipt projection may publish data.
-        let meta = self.project(context, &result)?;
         let outcome = meta["outcome"].as_str().expect("action outcome");
         if outcome != "unknown" {
             let data = action
@@ -445,6 +446,10 @@ impl<F, A: Send + Sync + 'static, M: Model + Serialize, Args, R: Send + 'static>
     /// Panics if inferred input isn't a complete mapping of a flat, editable schema, or if
     /// `result_schema()` doesn't describe `result_using()` on an action that isn't retryable.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the endpoint keeps its receipt, approval and record phases in order"
+    )]
     pub fn api<I: DeserializeOwned + Send + 'static>(
         mut self,
         configuration: impl Configuration<I, R>,
@@ -464,86 +469,234 @@ impl<F, A: Send + Sync + 'static, M: Model + Serialize, Args, R: Send + 'static>
                     let request = context.request();
                     let access = resolve(context).await?;
                     let respond = |receipt| receipt_response(resource, context, receipt);
+                    let required = action.approval::<A, M>()?;
                     if let Some(id) = request.route("requestId") {
                         if !valid_id(id) || request.uri().query().is_some() {
                             return Err(laravel::abort(400));
                         }
-                        let attempt = api_attempt(resource, &access, action, id)?;
+                        let attempt = api_attempt(resource, &access, action, id)?.with_approval(
+                            required.map(Guarded::Record),
+                            None,
+                            None,
+                        );
                         return respond(attempt.read(None).await?);
                     }
                     let key: M::Key = request.route_as("key")?;
-                    let Document {
-                        input,
-                        identifier,
-                        request_id,
-                    } = document(context, action.retryable)?;
-                    let pending = if let Some(request_id) = &request_id {
-                        let attempt = api_attempt(resource, &access, action, request_id)?
-                            .with_identifier(identifier.as_deref());
-                        match attempt
-                            .claim(Some(key.clone()), Value::Object(input.clone()))
-                            .await?
-                        {
-                            Claim::Replay(receipt) => return respond(receipt),
-                            Claim::New(pending) => Some(pending),
-                        }
-                    } else if action.result_guard.is_some() {
-                        let scope = (action.guard::<A, M>()?.deferred_scope)(&access);
-                        Some(Pending::checking_freshness(
-                            &resource.slug,
-                            action.name(),
-                            &serde_json::to_value(&key)?,
-                            scope,
-                        ))
-                    } else {
-                        None
-                    };
+                    let document = document(context, action.retryable, required.is_some())?;
                     let mut started = false;
-                    let result = resource
-                        .action_transaction(
-                            &access,
-                            key,
-                            RecordCheck {
-                                required: action.requires_read_identifier,
-                                identifier: identifier.as_deref(),
-                                lock: action.requires_record_lock,
-                            },
-                            None,
-                            async |model| {
-                                let bound = context.for_record(Some(model.clone()));
-                                let input = api.validate(bound, form.as_ref(), input).await?;
+                    rejected(
+                        async {
+                            let Document {
+                                input,
+                                mut identifier,
+                                request_id,
+                                approval_id,
+                            } = document;
+                            let approved = match (&required, &approval_id) {
+                                (Some(_), None)
+                                    if !action
+                                        .approval
+                                        .as_ref()
+                                        .is_some_and(|config| config.direct) =>
+                                {
+                                    return Err(request_approval_first());
+                                }
+                                (Some(rules), Some(id)) => {
+                                    let snapshot =
+                                        rules.review(resource).rounds()?.snapshot(id).await?;
+                                    identifier = identifier.or(snapshot.read_identifier);
+                                    Some((Arc::clone(rules), snapshot.input))
+                                }
+                                _ => None,
+                            };
+                            let direct_input = if request_id.is_some()
+                                && approval_id.is_none()
+                                && let Some(rules) = &required
+                                && rules.reviewer_applies()
+                                && let Some(record) = resource
+                                    .scoped(&access, Some(&key))?
+                                    .use_write_connection()
+                                    .find(key.clone())
+                                    .await?
+                            {
+                                resource.authorize_view_any(&access).await?;
+                                resource.authorize_view(&access, &record).await?;
+                                let mapped = api
+                                    .validate(
+                                        context.for_record(Some(record)),
+                                        form.as_ref(),
+                                        input.clone(),
+                                    )
+                                    .await?;
+                                Some(rules.input(&mapped)?)
+                            } else {
+                                None
+                            };
+                            let pending = if let Some(request_id) = &request_id {
+                                let attempt = api_attempt(resource, &access, action, request_id)?
+                                    .with_identifier(identifier.as_deref())
+                                    .with_approval(
+                                        required.clone().map(Guarded::Record),
+                                        approval_id.as_deref(),
+                                        approved
+                                            .as_ref()
+                                            .map(|(_, input)| input.clone())
+                                            .or(direct_input),
+                                    );
+                                match attempt
+                                    .claim(Some(key.clone()), Value::Object(input.clone()))
+                                    .await?
+                                {
+                                    Claim::Replay(receipt) => return respond(receipt),
+                                    Claim::New(pending) => Some(pending),
+                                }
+                            } else if action.result_guard.is_some() {
+                                let scope = (action.guard::<A, M>()?.deferred_scope)(&access);
+                                Some(Pending::checking_freshness(
+                                    &resource.slug,
+                                    action.name(),
+                                    &serde_json::to_value(&key)?,
+                                    approval_id.as_deref(),
+                                    scope,
+                                ))
+                            } else {
+                                None
+                            };
+                            let mut run = async |model: M, input: I| {
+                                ensure_approved(action)?;
                                 started = true;
                                 let run = handler.invoke(&access, (model,), input);
                                 Pending::run(pending.as_ref(), run).await
-                            },
-                        )
-                        .await;
-                    let Some(pending) = pending else {
-                        return api.respond(context, result);
-                    };
-                    if pending.accepted() {
-                        if let Err(error) = result {
-                            ActionReceipts::unknown(pending.id()).await?;
-                            return Ok(unknown(error));
-                        }
-                    } else if action.retryable {
-                        let id = pending.id();
-                        let result = match result {
-                            Err(error) if started => return Ok(unknown(error)),
-                            Err(error) => {
-                                settle(id, "unknown", "failure", &Map::new(), None).await?;
-                                return api.respond(context, Err(error));
+                            };
+                            let result = if let (Some((rules, approved)), Some(id)) =
+                                (approved, &approval_id)
+                            {
+                                // Map and validate under the lock, then compare with the approved input.
+                                let review = rules.review(resource);
+                                let target = key.to_string();
+                                let snapshot =
+                                    Snapshot::single(target, approved, identifier.clone());
+                                Box::pin(run_approved(
+                                    action,
+                                    &review,
+                                    resource,
+                                    &access,
+                                    key,
+                                    id,
+                                    snapshot,
+                                    async |model| {
+                                        let bound = context.for_record(Some(model.clone()));
+                                        let input =
+                                            api.validate(bound, form.as_ref(), input).await?;
+                                        Ok((rules.input(&input)?, input))
+                                    },
+                                    run,
+                                    // The API mapper determines the final outcome after commit.
+                                    |result| {
+                                        if direct_outcome(result) == "accepted" {
+                                            "accepted"
+                                        } else {
+                                            "unknown"
+                                        }
+                                    },
+                                ))
+                                .await
+                            } else {
+                                resource
+                                    .action_transaction(
+                                        &access,
+                                        key,
+                                        RecordCheck {
+                                            required: action.requires_read_identifier,
+                                            identifier: identifier.as_deref(),
+                                            lock: action.requires_record_lock,
+                                        },
+                                        None,
+                                        async |model| {
+                                            let bound = context.for_record(Some(model.clone()));
+                                            let input =
+                                                api.validate(bound, form.as_ref(), input).await?;
+                                            if let Some(rules) = &required {
+                                                rules
+                                                    .direct_record(
+                                                        action,
+                                                        resource,
+                                                        &access,
+                                                        &model,
+                                                        &rules.input(&input)?,
+                                                    )
+                                                    .await?;
+                                                return super::approval::approved(
+                                                    action,
+                                                    run(model, input),
+                                                )
+                                                .await;
+                                            }
+                                            run(model, input).await
+                                        },
+                                    )
+                                    .await
+                            };
+                            if let Some(pending) =
+                                pending.as_ref().filter(|pending| pending.accepted())
+                            {
+                                if let Err(error) = result {
+                                    ActionReceipts::unknown(pending.id()).await?;
+                                    return Ok(unknown(error));
+                                }
+                            } else {
+                                let result = match result {
+                                    Err(error) if action.retryable && started => {
+                                        return Ok(unknown(error));
+                                    }
+                                    Err(error) => {
+                                        if let Some(pending) =
+                                            pending.as_ref().filter(|_| action.retryable)
+                                        {
+                                            settle(
+                                                pending.id(),
+                                                "unknown",
+                                                "failure",
+                                                &Map::new(),
+                                                None,
+                                            )
+                                            .await?;
+                                        }
+                                        return api.respond(Err(error));
+                                    }
+                                    Ok(result) => result,
+                                };
+                                // A mapper error after the write leaves the outcome unknown.
+                                let meta = match api.project(context, &result) {
+                                    Ok(meta) => meta,
+                                    Err(error) => return Ok(unknown(error)),
+                                };
+                                let outcome = meta["outcome"].as_str().expect("action outcome");
+                                if let (Some(rules), Some(id)) = (&required, &approval_id) {
+                                    rules
+                                        .review(resource)
+                                        .rounds()?
+                                        .finish(id, Some(outcome))
+                                        .await?;
+                                }
+                                if !action.retryable {
+                                    return api.respond(Ok(meta));
+                                }
+                                let id = pending.as_ref().or_abort(500)?.id();
+                                if let Err(error) =
+                                    api.settle_result(meta, action, id, result).await
+                                {
+                                    return Ok(unknown(error));
+                                }
                             }
-                            Ok(result) => result,
-                        };
-                        if let Err(error) = api.settle_result(context, action, id, result).await {
-                            return Ok(unknown(error));
+                            let pending = pending.or_abort(500)?;
+                            let attempt =
+                                api_attempt(resource, &access, action, pending.request_id())?;
+                            respond(attempt.read(None).await?)
                         }
-                    } else {
-                        return api.respond(context, result);
-                    }
-                    let attempt = api_attempt(resource, &access, action, pending.request_id())?;
-                    respond(attempt.read(None).await?)
+                        .await,
+                        started,
+                    )
                 })
             });
             Arc::new(Exposed {
@@ -576,9 +729,10 @@ struct Document {
     input: Map<String, Value>,
     identifier: Option<String>,
     request_id: Option<String>,
+    approval_id: Option<String>,
 }
 
-fn document(context: &Context, retryable: bool) -> laravel::Result<Document> {
+fn document(context: &Context, retryable: bool, approval: bool) -> laravel::Result<Document> {
     let request = context.request();
     let kind = request
         .headers()
@@ -607,6 +761,11 @@ fn document(context: &Context, retryable: bool) -> laravel::Result<Document> {
         (false, None) => None,
         _ => return Err(laravel::abort(400)),
     };
+    let approval_id = match meta.remove("approvalId") {
+        Some(Value::String(id)) if approval && id.parse::<Uuid>().is_ok() => Some(id),
+        None => None,
+        _ => return Err(laravel::abort(400)),
+    };
     if !body.is_empty() || !meta.is_empty() || request.uri().query().is_some() {
         return Err(laravel::abort(400));
     }
@@ -614,6 +773,7 @@ fn document(context: &Context, retryable: bool) -> laravel::Result<Document> {
         input,
         identifier,
         request_id,
+        approval_id,
     })
 }
 
@@ -646,6 +806,20 @@ fn response(status: u16, body: Value) -> Response {
         .with_header(header::CACHE_CONTROL, "private, no-store");
     response.extensions_mut().insert(ActionResponse);
     response
+}
+
+fn rejected(result: laravel::Result<Response>, started: bool) -> laravel::Result<Response> {
+    match result {
+        Err(ref error)
+            if !started && let Some(conflict) = error.downcast_ref::<ApprovalConflict>() =>
+        {
+            Ok(response(
+                409,
+                json!({"meta":{"outcome":"rejected"},"errors":[{"status":"409","detail":conflict.to_string()}]}),
+            ))
+        }
+        result => result,
+    }
 }
 
 fn unknown(error: laravel::Error) -> Response {

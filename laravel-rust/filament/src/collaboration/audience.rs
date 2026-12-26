@@ -50,25 +50,28 @@ pub(crate) fn record_identity<M: Model>(
     if key.is_null() || key == "" {
         return Ok(None);
     }
-    // The logical database survives moving servers, so hosts, ports and credentials stay out.
-    // Typed options exist only for the drivers the application enables, so they leave the
-    // connection name to identify the database.
-    let database = match &connection.configuration().source {
-        Source::Url(url) => database_identity(url)?,
-        #[allow(
-            unreachable_patterns,
-            reason = "an application without database drivers has only URL sources"
-        )]
-        _ => Value::Null,
-    };
     Ok(Some(json!([
         "model",
         M::META.morph,
         connection.name(),
-        database,
+        logical_database(connection)?,
         M::META.table,
         key,
     ])))
+}
+
+pub(crate) fn logical_database(connection: &Connection) -> laravel::Result<Value> {
+    // The logical database survives moving servers, so hosts, ports and credentials stay out.
+    // Typed options exist only for the drivers the application enables, so they leave the
+    // connection name to identify the database.
+    match &connection.configuration().source {
+        Source::Url(url) => database_identity(url),
+        #[allow(
+            unreachable_patterns,
+            reason = "an application without database drivers has only URL sources"
+        )]
+        _ => Ok(Value::Null),
+    }
 }
 
 fn database_identity(source: &str) -> laravel::Result<Value> {

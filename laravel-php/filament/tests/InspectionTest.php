@@ -3,6 +3,7 @@
 namespace Filament\Tests\Inspection;
 
 use Filament\Actions\Action;
+use Filament\Actions\Approval;
 use Filament\Actions\DeleteAction;
 use Filament\Attribute as FilamentAttribute;
 use Filament\Contracts\HasAttribute;
@@ -95,11 +96,13 @@ function registerStaff(int $rateLimit = 5, bool $renameApi = true): Panel
                         ->required(static fn (callable $get): bool => $get('name') === 'x'),
                 ])
                 ->requiresReadIdentifier()
+                ->requiresApproval(Approval::make()->sharedAcrossPanels(['staff', 'app']))
                 ->rateLimit($rateLimit)
                 ->api($renameApi)
                 ->action(RenameProject::class),
             Action::make('archive')
                 ->retryable()
+                ->requiresApproval(Approval::make()->authorizeDirectRunUsing($manager))
                 ->authorizeResultUsing(static fn (): bool => true)
                 ->api()
                 ->action(ArchiveProject::class),

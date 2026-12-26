@@ -29,6 +29,7 @@ export function ModalSurface({
     submitBlocked,
     children,
     trigger,
+    afterContent,
     afterHeader,
     onOpenChange,
     modalActions,
@@ -45,6 +46,7 @@ export function ModalSurface({
     submitBlocked?: boolean
     children?: ReactNode
     trigger?: ReactElement
+    afterContent?: ReactNode
     afterHeader?: ReactNode
     onOpenChange: (open: boolean) => boolean | void
     modalActions?: ModalActions
@@ -128,6 +130,7 @@ export function ModalSurface({
                                     schema={body}
                                     layout={content.schemaLayout}
                                 />
+                                {afterContent}
                             </fieldset>
                         )}
                         <OperationScopeContext.Provider

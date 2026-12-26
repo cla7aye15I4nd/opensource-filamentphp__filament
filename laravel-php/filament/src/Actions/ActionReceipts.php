@@ -2,6 +2,7 @@
 
 namespace Filament\Actions;
 
+use Filament\Actions\Concerns\EncodesActionData;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +16,8 @@ use stdClass;
  */
 class ActionReceipts
 {
+    use EncodesActionData;
+
     /** @internal The JSON Schema pattern of a request ID, which also can't be `.` or `..`. */
     public const string REQUEST_ID_PATTERN = '^[A-Za-z0-9._:-]{1,255}$';
 
@@ -180,37 +183,5 @@ class ActionReceipts
     {
         /** @var array<string, mixed> */
         return json_decode($json, true, flags: JSON_THROW_ON_ERROR);
-    }
-
-    /** @param array<array-key, mixed> $data */
-    private function encode(array $data): string
-    {
-        return json_encode($this->canonical($data), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
-    }
-
-    private function canonical(mixed $value): mixed
-    {
-        if ($value instanceof stdClass) {
-            $fields = get_object_vars($value);
-            ksort($fields, SORT_STRING);
-
-            return (object) array_map($this->canonical(...), $fields);
-        }
-
-        if (! is_array($value)) {
-            if (! is_scalar($value) && ($value !== null)) {
-                throw new InvalidArgumentException('Receipt values must be JSON data.');
-            }
-
-            return $value;
-        }
-
-        if (! array_is_list($value)) {
-            ksort($value, SORT_STRING);
-
-            return (object) array_map($this->canonical(...), $value);
-        }
-
-        return array_map($this->canonical(...), $value);
     }
 }

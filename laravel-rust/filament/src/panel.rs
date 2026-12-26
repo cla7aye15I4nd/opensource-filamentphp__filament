@@ -914,7 +914,7 @@ impl fmt::Debug for ModifyOpenApi {
 
 #[cfg(feature = "database")]
 #[derive(Clone)]
-pub(crate) struct CurrentPanel(String);
+pub(crate) struct CurrentPanel(Arc<Settings>);
 
 #[cfg(feature = "database")]
 impl CurrentPanel {
@@ -922,8 +922,12 @@ impl CurrentPanel {
         LaravelContext::current().and_then(|context| context.request().map(RequestState::local))
     }
 
+    pub(crate) fn settings() -> Option<Arc<Settings>> {
+        Self::slot()?.get().map(|panel| Arc::clone(&panel.0))
+    }
+
     pub(crate) fn id() -> Option<String> {
-        Self::slot()?.get().map(|panel| panel.0.clone())
+        Self::slot()?.get().map(|panel| panel.0.id.clone())
     }
 }
 
@@ -956,7 +960,7 @@ fn register_resources<User>(
     }
 
     let mut middleware = MiddlewareGroup::new()
-        .with(CurrentPanel(panel.id.clone()))
+        .with(CurrentPanel(Arc::clone(&panel)))
         .with(panel.api_middleware.clone())
         .with(auth::require_api_user)
         .with(panel.middleware.clone());
@@ -1187,7 +1191,7 @@ impl<User: Clone + Send + Sync + 'static, Tenant: Clone + Send + Sync + 'static>
                 .unwrap_or_default()
                 .with(panel.middleware.clone());
             #[cfg(feature = "database")]
-            middleware.prepend(CurrentPanel(panel.id.clone()));
+            middleware.prepend(CurrentPanel(Arc::clone(&panel)));
             let protected = accounts.is_some();
             if let Some(accounts) = &accounts {
                 route.middleware(middleware.clone()).group(|route| {

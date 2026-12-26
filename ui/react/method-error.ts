@@ -58,3 +58,12 @@ export const unknownOutcome = {
     message:
         "We couldn't confirm what happened. Check the result before making more changes.",
 } as const
+
+/** Whether a refused write means the shown data is out of date. */
+export function needsRefresh(error: unknown) {
+    return (
+        error instanceof MethodError &&
+        (error.redirected ||
+            [401, 403, 404, 409, 410, 419].includes(error.status))
+    )
+}

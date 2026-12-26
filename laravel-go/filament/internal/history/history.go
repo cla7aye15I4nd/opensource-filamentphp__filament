@@ -57,10 +57,10 @@ func Identity[T any](ctx context.Context, record *T) (string, error) {
 
 type currentChange struct{}
 
-// Requested is a change Filament makes for one user, such as applying their proposal, and another user performs.
+// Requested attributes a reviewer's write to both participants in the approval.
 type Requested struct {
-	Source                   string
-	RequestedBy, PerformedBy any
+	Group, RequesterID string
+	PerformedBy        any
 }
 
 // WithChange describes the writes in ctx. A later call replaces it for the returned context only.
@@ -85,6 +85,32 @@ func WithPanelUser(ctx context.Context, user any) (marked context.Context, end f
 	save.active.Store(true)
 
 	return context.WithValue(ctx, panelUser{}, save), func() { save.active.Store(false) }
+}
+
+type approvedRun struct{}
+
+type approval struct {
+	user   any
+	group  string
+	active atomic.Bool
+}
+
+// WithApproval marks writes in ctx as an approved run by user, which may be nil, grouped under the round's ID, until end is called.
+func WithApproval(ctx context.Context, user any, group string) (marked context.Context, end func()) {
+	run := &approval{user: user, group: group}
+	run.active.Store(true)
+
+	return context.WithValue(ctx, approvedRun{}, run), func() { run.active.Store(false) }
+}
+
+// Approval reports whether ctx is in a running approved run, with its performer and round ID.
+func Approval(ctx context.Context) (user any, group string, ok bool) {
+	run, ok := ctx.Value(approvedRun{}).(*approval)
+	if !ok || !run.active.Load() {
+		return nil, "", false
+	}
+
+	return run.user, run.group, true
 }
 
 // PanelUser reports whether ctx is in a running panel form save, and its signed-in user.

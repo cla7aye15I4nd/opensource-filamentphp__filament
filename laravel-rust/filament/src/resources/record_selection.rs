@@ -25,7 +25,7 @@ pub struct RecordSelection<M: Model, A: Authenticatable> {
     actor: A::Id,
     panel: Option<String>,
     tenant: Option<String>,
-    connection: Option<String>,
+    pub(crate) connection: Option<String>,
     list: Option<String>,
     filters: Filters,
     values: Values,

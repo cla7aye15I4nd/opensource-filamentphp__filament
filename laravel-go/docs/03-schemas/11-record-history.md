@@ -129,6 +129,8 @@ func ImportProject(ctx context.Context, project *models.Project, buyer *models.U
 
 Use `history.Agent("catalogue-assistant")` for an agent or `history.User(user)` for a person. A panel form save records the panel's signed-in user as the actor, with the source `panel`, unless it runs inside your own `Change`. Writes in `AfterSave()` and other work after the commit aren't part of it. Filament never assumes the signed-in user did any other write.
 
+An [approved action](../actions/approvals#running-an-approved-action) records its requester as the actor, with the source `approval` and the approval request ID as the group. Outside a panel request, the entry has an actor only when a panel the resource is registered on knows the user. When [the reviewer applies changes](../actions/approvals#letting-the-reviewer-apply-changes), history records both the requester and the reviewer who performed the change.
+
 `RequestedBy()` and `history.User()` default to the `web` guard. Use `RequestedByGuard("buyers")` or `history.User(user).WithGuard("staff")` to record a different guard.
 
 Reuse the group ID for writes from the same import. Everyone who can see any change in an entry can see its source, group, reason and attribution, so keep restricted values out of that information.

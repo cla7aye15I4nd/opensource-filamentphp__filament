@@ -49,6 +49,12 @@ namespace App\Models {
     class Product extends Model {}
 }
 
+namespace App\Filament\Resources\Orders {
+    use Filament\Resources\Resource;
+
+    class OrderResource extends Resource {}
+}
+
 namespace App\Actions {
     use App\Models\Order;
     use App\Models\User;

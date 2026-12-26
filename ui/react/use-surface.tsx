@@ -70,6 +70,9 @@ interface Feedback {
     blocked: boolean
 }
 
+// Keep extra form controls out of the public `useSurface()` options.
+export const extraFields = Symbol('extraFields')
+
 interface Invocation extends OpeningAction {
     id: number
     source?: string
@@ -85,6 +88,9 @@ interface Invocation extends OpeningAction {
     replacement?: ActionReplacement
     cancelParent?: (replacement?: ActionReplacement) => void
     color?: string | null
+    [extraFields]?: (
+        setArguments: (values: Record<string, unknown>) => void,
+    ) => ReactNode
     canStart?: () => boolean
     succeeded?: (
         skipRedirect: boolean,
@@ -196,6 +202,7 @@ type OpeningOptions = OpeningAction &
         Invocation,
         | 'action'
         | 'color'
+        | typeof extraFields
         | 'canStart'
         | 'succeeded'
         | 'failed'
@@ -440,6 +447,7 @@ function MountedSurface({
     const [discarding, setDiscarding] = useState(false)
     const [pending, setPending] = useState(false)
     const [open, setOpen] = useState(true)
+    const extraArguments = useRef<Record<string, unknown>>({})
     const writes = useRef(0)
     const submissions = useRef(0)
     const childVersion = useRef(0)
@@ -770,6 +778,7 @@ function MountedSurface({
                     if (applies) {
                         methodArguments.mount = {
                             ...invocation.arguments,
+                            ...extraArguments.current,
                             ...request.arguments,
                         }
                         const execute = () =>
@@ -920,6 +929,12 @@ function MountedSurface({
                                             submitActionColor={invocation.color}
                                             definition={definition}
                                             content={content}
+                                            afterContent={invocation[extraFields]?.(
+                                                (values) => {
+                                                    extraArguments.current =
+                                                        values
+                                                },
+                                            )}
                                             submitBlocked={feedback?.blocked}
                                             pending={pending}
                                             onOpenChange={(next) => {
