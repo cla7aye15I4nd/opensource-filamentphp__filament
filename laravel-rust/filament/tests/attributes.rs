@@ -1301,21 +1301,14 @@ mod access {
                 let mut values = serde_json::Map::new();
                 for (key, record) in records {
                     let order = record.subject::<Value>()?.unwrap_or_default();
-                    let mut names: Vec<&String> = order
+                    let mut names: Vec<_> = order
                         .as_object()
-                        .map(|order| order.keys().collect())
-                        .unwrap_or_default();
-                    names.sort();
-                    values.insert(
-                        key,
-                        json!(
-                            names
-                                .iter()
-                                .map(|name| name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        ),
-                    );
+                        .expect("order attributes")
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    names.sort_unstable();
+                    values.insert(key, json!(names.join(",")));
                 }
                 Ok(values)
             },

@@ -2406,8 +2406,7 @@ async fn a_bound_table_resolves_its_named_list_once_and_rechecks_the_page_when_o
                 "closed",
             );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let call =
-            |method, arguments| common::call("projects:active", method, arguments, json!({}));
+        let call = |method, input| common::call("projects:active", method, input, json!({}));
         app.post(common::PAGE)
             .acting_as(&user)
             .json(call(
