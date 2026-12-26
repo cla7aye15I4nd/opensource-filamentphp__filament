@@ -134,9 +134,37 @@ The resource's table settings also define its [filters, sorting](../resources/ov
 
 Users can open **Filters** and choose **Apply filters** to update the table. They can remove an applied filter from the toolbar or choose **Reset** to return to the default filters.
 
-When the table or its surrounding layout refreshes, Filament keeps the current page, page size, sort, applied filters and unfinished filter edits. If the current page disappears, Filament loads the last remaining page, or page 1 if the list is empty. If the server rejects the table settings, Filament restores the initial settings.
+When the table or its surrounding layout refreshes, Filament keeps the current page, page size, sort, applied filters and unfinished filter edits. If the current page disappears, Filament loads the last remaining page, or the first page when there's no total. If the server rejects the table settings, Filament restores the initial settings.
 
 `sortable()` makes the column sortable in the table. When you declare resource attributes, their `sortable()` settings decide sorting for `paginate()` and the API. Use `sortable(false)` on the column to hide sorting in the table.
+
+### Using simple pagination
+
+By default, Filament counts the matching records and displays numbered pages. Use `PaginationMode::Simple` to skip the count and show **Previous** and **Next** instead:
+
+```php
+use Filament\Tables\Enums\PaginationMode;
+use Filament\Tables\Table;
+
+Table::make()
+    ->paginationMode(PaginationMode::Simple);
+```
+
+### Using cursor pagination
+
+Simple pagination still skips the records on earlier pages. To start at the last record you saw, use `PaginationMode::Cursor` and index the sort column and primary key together:
+
+```php
+use Filament\Tables\Enums\PaginationMode;
+use Filament\Tables\Table;
+
+Table::make()
+    ->paginationMode(PaginationMode::Cursor);
+```
+
+<DynamicSetting language="php" methods="paginationMode()" expressions="none" />
+
+Pass `PaginationMode::Default` to count records or `null` to clear the current setting and restore the [inherited mode](../resources/overview#choosing-a-pagination-mode).
 
 ## Refreshing live lists
 
@@ -381,6 +409,12 @@ Table::make()
         );
     });
 ```
+
+If the mode varies, request `PaginationMode $paginationMode` in `records()`. For simple pagination, return a Laravel `Paginator` instead.
+
+For cursor pagination, accept `int | string $page` and return a `CursorPaginator` with keyed rows. `$page` is `1` on the first request and an encoded Laravel cursor on subsequent requests.
+
+Laravel resets the row keys when constructing a `CursorPaginator`. Restore them before returning it with `$paginator->setCollection($paginator->getCollection()->keyBy('id'))`.
 
 ## Creating a custom column
 

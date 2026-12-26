@@ -106,7 +106,11 @@ Application::configure()
     })
 ```
 
-`records()` receives the `Context` and `DataSourceOptions`, and returns records keyed by record key: every matching record as a `Vec`, or a `Paginator` for the requested page. Its `list` holds the filters, sort and page that a table's [`records()`](../tables/overview#supplying-your-own-records) receives, and `search` holds an option search. Filament has already validated each input against the list. `keys` lists the records a lookup needs.
+`records()` receives the `Context` and `DataSourceOptions`. `options.list` holds the validated filters, sort, page, cursor and page size. `options.search` holds an option search and `options.keys` lists the records a lookup needs.
+
+By default, return every matching record as a `Vec` or a `Paginator` for the requested page. If you set a [pagination mode](overview#choosing-a-pagination-mode) on the source's list, return the [matching paginator](../tables/overview#supplying-your-own-records) for list requests.
+
+Use `options.list.pagination_mode` to distinguish a cursor list from a select's first page. Options and key lookups use `PaginationMode::Simple` and accept a numbered paginator or all matching records.
 
 An attribute's `authorize_view()` callback receives each row as a `filament::resources::Record<String>` from `context.subject()`, or `None` before the read. When the same enum also describes a `Country` model, check `context.subject::<Country>()` as well.
 
@@ -122,5 +126,7 @@ Send a JSON object with `Content-Type: application/json`. Use the [React data he
 | `{"optionLabels": ["3", "8"]}` | `{"optionLabels": {"3": "Oak"}}` |
 
 Send `{}` for the first page of the default list. Leave out `attributes` to receive every value the source offers. Options are labelled by the record title, and `search` matches it.
+
+Simple pagination returns `hasMore` instead of `total`. Cursor pagination returns `previousCursor` and `nextCursor` instead of `page` and `total`. Send a non-null cursor as `cursor` with the same list, filters, sort and page size.
 
 An unknown input, or a value the list doesn't offer, returns 422 with `{"message": "Invalid data request.", "parameter": "sort"}`. A guest receives 401. A user who can't access the resource receives 403 for a list, and 404 for a record, as does an unknown list or record.

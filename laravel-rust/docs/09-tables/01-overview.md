@@ -6,7 +6,7 @@ title: Overview
 
 A `Table` displays a [resource list](../resources/overview), [records from a query](#displaying-records-from-a-query) or [records you supply](#supplying-your-own-records). Add it to a page's schema where you want it to appear.
 
-When the table or its surrounding layout refreshes, Filament keeps the current page, page size, sort, applied filters and unfinished filter edits. If the current page disappears, Filament loads the last remaining page, or page 1 if the list is empty. If the server rejects the table settings, Filament restores the initial settings.
+When the table or its surrounding layout refreshes, Filament keeps the current position, page size, sort, applied filters and unfinished filter edits. If the current page disappears, Filament loads the last remaining page with counted pagination or the first page with simple or cursor pagination. If the server rejects the table settings, Filament restores the initial settings.
 
 Use `table()` on the resource to configure its columns and list defaults. The callback receives a table without columns. This example uses the `Project` model and signed-in `User` from the [resources guide](../resources/overview#defining-a-resource), with an additional `active: bool` field on `Project`:
 
@@ -149,6 +149,34 @@ The resource's table settings also define its [filters, sorting](../resources/ov
 Users can open **Filters** and choose **Apply filters** to update the table. They can remove an applied filter from the toolbar or choose **Reset** to return to the default filters.
 
 `sortable(true)` makes the column sortable in the table. For `paginate()` and the API, explicitly declared attributes decide sorting instead. Use `sortable(false)` on the column to hide sorting in the table.
+
+### Using simple pagination
+
+By default, Filament counts the matching records and displays numbered pages. Use `PaginationMode::Simple` to skip the count and show **Previous** and **Next** instead:
+
+```rust
+use filament::tables::{PaginationMode, Table};
+
+fn simple_table<A>(table: Table<A>) -> Table<A> {
+    table.pagination_mode(PaginationMode::Simple)
+}
+```
+
+### Using cursor pagination
+
+Simple pagination still skips the records on earlier pages. To start at the last record you saw, use `PaginationMode::Cursor` and index the sort column and primary key together:
+
+```rust
+use filament::tables::{PaginationMode, Table};
+
+fn cursor_table<A>(table: Table<A>) -> Table<A> {
+    table.pagination_mode(PaginationMode::Cursor)
+}
+```
+
+<DynamicSetting language="rust" methods="pagination_mode()" expressions="none" />
+
+Pass `PaginationMode::Default` to `pagination_mode()` to count records or use `without_pagination_mode()` to clear the current setting and restore the [inherited mode](../resources/overview#choosing-a-pagination-mode).
 
 ## Refreshing live lists
 
@@ -436,6 +464,10 @@ Table::new()
 The callback receives `Context` and `filament::tables::ListOptions`. Restrict the records to the current caller on every request and apply `filters`, `sort` and `direction` before paginating.
 
 With `paginated([10, 25])`, use `page` and `per_page` to load the requested page. Return `laravel::pagination::Paginator::new(rows, total, options.per_page, options.page)` with the count of all matching records.
+
+If the mode varies, check `options.pagination_mode` in `records()`. For simple pagination, return `filament::tables::Records::simple(rows, has_more)` or a Laravel `SimplePaginator`.
+
+For cursor pagination, use `options.cursor` (`None` on the first request) and return `Records::cursor(rows, previous, next)`. With the `database` feature, you may also return a Laravel `CursorPaginator`. Use `None` for a missing position. Filament protects your positions before sending them to the browser.
 
 Use `without_records()` to remove a custom provider before switching to `query()`.
 

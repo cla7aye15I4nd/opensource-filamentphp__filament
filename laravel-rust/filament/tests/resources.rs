@@ -19,8 +19,8 @@ mod display;
 mod receipts;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use filament::actions::{
     Action, ActionApi, ActionReceipt, ActionReceipts, ResultContext, StaleRecord,
@@ -33,10 +33,11 @@ use filament::resources::filters::{
     BaseFilter, Filter, Indicator, QueryBuilder, SelectFilter, TextFilter,
 };
 use filament::resources::{
-    Attribute, AttributeGroup, AttributeName, Record, RecordList, RegisteredResource, Resource,
+    Attribute, AttributeGroup, AttributeName, Record, RecordList, RecordPage, RegisteredResource,
+    Resource,
 };
-use filament::schemas::{Component, EmptyState, Method, Modal, Text};
-use filament::tables::{Column, Table, TextColumn};
+use filament::schemas::{Component, EmptyState, Method, Modal, Section, Text};
+use filament::tables::{Column, PaginationMode, Records, Table, TextColumn};
 use filament::{Context, Page, Panel, Schema, Subject};
 use laravel::OrAbort;
 use laravel::auth;
@@ -45,7 +46,6 @@ use laravel::db::{self, Builder, Decode, Direction, Row, values};
 use laravel::hash::PasswordHash;
 use laravel::http::{Next, Request, Response, middleware};
 use laravel::model::{Users, model};
-use laravel::pagination::Paginator;
 use laravel::str::{Uuid, uuid};
 use laravel::testing::prelude::*;
 use laravel::validation::InvalidInput;
@@ -167,7 +167,7 @@ async fn paginate(
     projects: &Resource<Project, Access>,
     access: &Access,
     options: &Value,
-) -> laravel::Result<Paginator<Record<u64>>> {
+) -> laravel::Result<RecordPage<u64>> {
     let mut query = projects.paginate(access);
     if let Some(list) = options["list"].as_str() {
         query = query.list(list);
@@ -1593,7 +1593,7 @@ async fn a_panel_scopes_lookups_and_lists_to_the_user_authenticated_on_each_requ
             Ok(format!(
                 "selected: {}, total: {}",
                 selected.is_some(),
-                page.total()
+                page.total().expect("counted list")
             ))
         }
     });
@@ -1659,7 +1659,7 @@ async fn filter_forms_read_from_application_code_resolve_with_the_current_panel_
                 .select_all_records(&user)
                 .filter("cost", from)
                 .await?;
-            Ok(page.total().to_string())
+            Ok(page.total().expect("counted list").to_string())
         }
     });
     let app = common::configure([])
@@ -1824,11 +1824,15 @@ async fn query_builder_filter_query_replaces_only_the_validated_comparisons() ->
             .paginate(&())
             .filter("queryBuilder", group("Elm"))
             .await?;
-        assert_eq!(page.total(), 1);
+        assert_eq!(page.total(), Some(1));
         assert_eq!(page.items()[0].key, 3);
         Ok(())
     })
     .await
+}
+
+fn page_keys(page: &RecordPage<u64>) -> Vec<u64> {
+    page.items().iter().map(|record| record.key).collect()
 }
 
 #[laravel::test]
@@ -1863,7 +1867,13 @@ async fn query_builder_custom_operators_match_only_in_their_branch_and_scoped_li
                 ]),
             ])]),
         )
-        .lists([("titles", RecordList::new().only([Project::name]))]);
+        .lists([
+            ("titles", RecordList::new().only([Project::name])),
+            (
+                "seek",
+                RecordList::new().pagination_mode(PaginationMode::Cursor),
+            ),
+        ]);
     let app = common::configure([]).with_migrations(migrations()).create();
     app.scope(async || {
         seed().await?;
@@ -1877,17 +1887,13 @@ async fn query_builder_custom_operators_match_only_in_their_branch_and_scoped_li
             {"constraint":"state","operator":"matches.inverse","settings":{"value":"open"}},
             {"constraint":"state","operator":"inactive"}
         ]});
-        let page = projects
-            .paginate(&access)
-            .filter("queryBuilder", group.clone())
-            .await?;
-        assert_eq!(
-            page.items()
-                .iter()
-                .map(|record| record.key)
-                .collect::<Vec<_>>(),
-            [3, 4, 6]
-        );
+        for read in [
+            projects.paginate(&access),
+            projects.paginate(&access).list("seek"),
+        ] {
+            let page = read.filter("queryBuilder", group.clone()).await?;
+            assert_eq!(page_keys(&page), [3, 4, 6]);
+        }
         assert!(
             projects
                 .paginate(&access)
@@ -1904,16 +1910,433 @@ async fn query_builder_custom_operators_match_only_in_their_branch_and_scoped_li
             .paginate(&access)
             .filter("queryBuilder", group)
             .await?;
-        assert_eq!(
-            page.items()
-                .iter()
-                .map(|record| record.key)
-                .collect::<Vec<_>>(),
-            [2]
-        );
+        assert_eq!(page_keys(&page), [2]);
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn pagination_modes_seek_both_ways_without_counting_or_skipping_ties() -> laravel::Result<()>
+{
+    let app = common::configure([]).with_migrations(migrations()).create();
+    app.scope(async || {
+        seed().await?;
+        let projects = Resource::new(Project::query)
+            .modify_query_using(|tenant: &i64, query| {
+                query.filter(Project::organization_id.eq(*tenant))
+            })
+            .table(|table| {
+                table
+                    .columns([TextColumn::new(Project::name).sortable(true)])
+                    .paginated([2, 5])
+                    .filters([TextFilter::new(Project::name)])
+                    .pagination_mode(|_: &i64| panic!("replaced mode"))
+                    .pagination_mode(PaginationMode::Simple)
+            })
+            .lists([
+                (
+                    "recent",
+                    RecordList::new().pagination_mode(|_: &i64| PaginationMode::Cursor),
+                ),
+                (
+                    "inherited",
+                    RecordList::new()
+                        .pagination_mode(PaginationMode::Default)
+                        .without_pagination_mode(),
+                ),
+                (
+                    "counted",
+                    RecordList::new().pagination_mode(PaginationMode::Default),
+                ),
+            ]);
+        assert_eq!(
+            projects.paginate(&7).list("counted").await?.total(),
+            Some(6)
+        );
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::clone(&queries);
+        db::listen(move |query| events.lock().unwrap().push(query.sql.to_lowercase()));
+        let simple = projects.paginate(&7).list("inherited").page(3).await?;
+        assert_eq!(page_keys(&simple), [6, 8]);
+        assert_eq!(simple.current_page(), Some(3));
+        assert_eq!(simple.total(), None);
+        assert!(!simple.has_more_pages());
+        assert_eq!(queries.lock().unwrap().len(), 1);
+        assert!(!queries.lock().unwrap()[0].contains(" in (select"));
+        queries.lock().unwrap().clear();
+
+        let read = || {
+            projects
+                .paginate(&7)
+                .list("recent")
+                .sort(Project::name)
+                .direction(Direction::Desc)
+        };
+        let first = read().await?;
+        let cursor = first.next_cursor().unwrap();
+        let second = read().cursor(cursor).await?;
+        let previous = read().cursor(second.previous_cursor().unwrap()).await?;
+        assert_eq!(page_keys(&first), [8, 5]);
+        assert_eq!(page_keys(&second), [1, 4]);
+        assert_eq!(page_keys(&previous), [8, 5]);
+        assert_eq!(previous.previous_cursor(), None);
+        assert_eq!(first.current_page(), None);
+        assert_eq!(first.total(), None);
+        let reads = queries.lock().unwrap().len();
+        assert!((3..=7).contains(&reads));
+        for invalid in [
+            read().cursor(format!("{cursor}x")),
+            read().page(2),
+            read().cursor(cursor).per_page(5),
+            read().cursor(cursor).filter("name", "Oak"),
+            read().cursor(cursor).direction(Direction::Asc),
+            projects.paginate(&7).cursor(cursor),
+        ] {
+            assert_eq!(invalid.await.unwrap_err().status(), 422);
+        }
+        let queries = queries.lock().unwrap();
+        assert_eq!(queries.len(), reads);
+        for query in &*queries {
+            assert!(
+                (1..=3).any(|size| query.ends_with(&format!(" limit {size}")))
+                    && !query.contains(" or ")
+                    && !query.contains("count(")
+                    && !query.contains("offset")
+                    && !query.contains(" in (select"),
+                "{query}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn pagination_modes_reapply_a_moving_query_boundary_on_each_page() -> laravel::Result<()> {
+    let app = common::configure([]).with_migrations(migrations()).create();
+    app.scope(async || {
+        seed().await?;
+        let projects = Resource::new(Project::query)
+            .modify_query_using(|cutoff: &u64, query| query.filter(Project::id.gt(*cutoff)))
+            .list(
+                RecordList::new()
+                    .paginated([2])
+                    .pagination_mode(PaginationMode::Cursor),
+            );
+        let first = projects.paginate(&0).await?;
+        assert_eq!(page_keys(&first), [1, 2]);
+        let second = projects
+            .paginate(&4)
+            .cursor(first.next_cursor().unwrap())
+            .await?;
+        assert_eq!(page_keys(&second), [5, 6]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn pagination_modes_only_order_scoped_keys_for_limits_and_offsets() -> laravel::Result<()> {
+    let app = common::configure([]).with_migrations(migrations()).create();
+    app.scope(async || {
+        seed().await?;
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let events = Arc::clone(&queries);
+        db::listen(move |query| events.lock().unwrap().push(query.sql.to_lowercase()));
+        let projects = Resource::new(Project::query)
+            .modify_query_using(|(): &(), query| query.distinct().order_by(Project::budget.desc()));
+        assert_eq!(projects.paginate(&()).await?.total(), Some(7));
+        assert!(projects.find(&(), 6).await?.is_some());
+        {
+            let queries = queries.lock().unwrap();
+            assert_eq!(queries.len(), 3);
+            for query in &*queries {
+                assert!(query.contains(" in (select distinct "), "{query}");
+                assert!(!query.contains(" desc"), "{query}");
+            }
+        }
+
+        let projects = Resource::new(Project::query)
+            .modify_query_using(|(): &(), query| query.order_by(Project::id.desc()).offset(1));
+        assert_eq!(projects.paginate(&()).await?.total(), Some(6));
+        assert!(projects.find(&(), 1).await?.is_some());
+        assert!(projects.find(&(), 8).await?.is_none());
+
+        let projects = Resource::new(Project::query)
+            .modify_query_using(|(): &(), query| query.order_by(Project::id.desc()).limit(2))
+            .list(
+                RecordList::new()
+                    .pagination_mode(PaginationMode::Cursor)
+                    .paginated([1]),
+            );
+        let first = projects.paginate(&()).await?;
+        assert_eq!(first.items()[0].key, 6);
+        let second = projects
+            .paginate(&())
+            .cursor(first.next_cursor().unwrap())
+            .await?;
+        assert_eq!(second.items()[0].key, 8);
+        assert_eq!(second.next_cursor(), None);
+        assert!(projects.find(&(), 1).await?.is_none());
+        assert!(projects.find(&(), 6).await?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+#[model(table = "projects")]
+struct PrioritizedProject {
+    id: u64,
+    priority: Option<i64>,
+}
+
+#[laravel::test]
+async fn pagination_modes_follow_the_database_order_across_nulls_in_both_directions()
+-> laravel::Result<()> {
+    let app = common::configure([]).with_migrations(migrations()).create();
+    app.scope(async || {
+        seed().await?;
+        for key in [2, 4, 6] {
+            PrioritizedProject::find_or_fail(key)
+                .await?
+                .update()
+                .priority(Some(1))
+                .await?;
+        }
+        let projects = Resource::new(PrioritizedProject::query)
+            .attributes([Attribute::new(PrioritizedProject::priority).sortable(true)])
+            .list(RecordList::new().paginated([1, 10]))
+            .lists([(
+                "seek",
+                RecordList::new().pagination_mode(PaginationMode::Cursor),
+            )]);
+        for direction in [Direction::Asc, Direction::Desc] {
+            let read = || {
+                projects
+                    .paginate(&())
+                    .sort(PrioritizedProject::priority)
+                    .direction(direction)
+            };
+            let counted = read().per_page(10).await?;
+            let seek = || read().list("seek").per_page(1);
+            let mut page = seek().await?;
+            assert_eq!(page.items()[0].key, counted.items()[0].key);
+            for record in &counted.items()[1..] {
+                page = seek().cursor(page.next_cursor().unwrap()).await?;
+                assert_eq!(page.items()[0].key, record.key);
+            }
+            assert_eq!(page.next_cursor(), None);
+            for record in counted.items().iter().rev().skip(1) {
+                page = seek().cursor(page.previous_cursor().unwrap()).await?;
+                assert_eq!(page.items()[0].key, record.key);
+            }
+            assert_eq!(page.previous_cursor(), None);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn pagination_modes_bind_cursors_to_the_resolved_key_of_each_nested_table() {
+    let table = || {
+        Table::new()
+            .columns([TextColumn::new("name")])
+            .paginated([1])
+            .pagination_mode(PaginationMode::Cursor)
+    };
+    let custom = || {
+        table().records(|_, options| async move {
+            let key = if options.cursor.is_some() { "2" } else { "1" };
+            Ok(Records::cursor(
+                vec![Record::new(key.to_owned(), [("name", key.into())])],
+                None,
+                Some("after one".to_owned()),
+            ))
+        })
+    };
+    let page = Page::new("settings").content((
+        Section::new("Open").key("open").schema([custom()]),
+        Section::new("Closed").key("closed").schema([custom()]),
+        Section::new("Recent")
+            .key("recent")
+            .schema([table().query(Project::query())]),
+        Section::new("All")
+            .key("all")
+            .schema([table().query(Project::query())]),
+        Action::new("preview").modal(Modal::new().schema([custom()])),
+        Action::new("compare").modal(Modal::new().schema([custom()])),
+    ));
+    let app = table_app(Panel::new("admin").pages([page]));
+    app.scope(seed).await.unwrap();
+    let user = member(1, 7);
+    let page = app
+        .get(common::PAGE)
+        .acting_as(&user)
+        .header("X-Inertia", "true")
+        .await
+        .assert_ok()
+        .json();
+    let schema = &page["props"]["page"]["schema"];
+    for (index, key, sibling) in [
+        (0, "open.table", "closed.table"),
+        (2, "recent.table", "all.table"),
+    ] {
+        let table = &schema[index]["schema"][0];
+        assert_eq!(table["key"], key);
+        let cursor = table["props"]["nextCursor"].as_str().unwrap();
+        let next = async |key: &str, viewer: &User| {
+            app.post(common::PAGE)
+                .acting_as(viewer)
+                .json(common::call(
+                    key,
+                    "getRecords",
+                    json!({"cursor": cursor}),
+                    json!({}),
+                ))
+                .await
+        };
+        next(key, &user)
+            .await
+            .assert_ok()
+            .assert_json_path("result.records.0.key", "2");
+        next(sibling, &user).await.assert_status(422);
+        next(key, &member(2, 7)).await.assert_status(422);
+    }
+
+    let modal = app
+        .post(common::PAGE)
+        .acting_as(&user)
+        .json(common::call(
+            "preview",
+            "prepareSurface",
+            json!({"surface":"modal"}),
+            json!({}),
+        ))
+        .await
+        .assert_ok()
+        .json();
+    let cursor = modal["result"]["schema"][0]["props"]["nextCursor"]
+        .as_str()
+        .unwrap();
+    let next = async |owner: &str| {
+        let request = common::call("table", "getRecords", json!({"cursor":cursor}), json!({}));
+        app.post(common::PAGE)
+            .acting_as(&user)
+            .json(common::call(
+                owner,
+                "readSurface",
+                json!({"surface":"modal", "key":"modal", "request":request}),
+                json!({}),
+            ))
+            .await
+    };
+    next("preview")
+        .await
+        .assert_ok()
+        .assert_json_path("result.result.records.0.key", "2");
+    next("compare").await.assert_status(422);
+}
+
+#[laravel::test]
+async fn pagination_modes_recheck_table_positions_and_recover_disappearing_pages() {
+    let model = project_table(
+        Table::new()
+            .key("model")
+            .query(Project::query().filter(Project::organization_id.eq(7))),
+    )
+    .pagination_mode(PaginationMode::Cursor);
+    let custom = Table::new()
+        .key("custom")
+        .columns([TextColumn::new("name")])
+        .paginated([1])
+        .pagination_mode(PaginationMode::Cursor)
+        .records(|_, options| async move {
+            assert_eq!(options.pagination_mode, PaginationMode::Cursor);
+            let key = match options.cursor.as_deref() {
+                None => "oak",
+                Some("after oak") => "elm",
+                _ => panic!("unexpected provider cursor"),
+            };
+            Ok(Records::cursor(
+                vec![Record::new(key.to_owned(), [("name", key.into())])],
+                None,
+                Some("after oak".to_owned()),
+            ))
+        });
+    let simple = Table::new()
+        .key("simple")
+        .columns([TextColumn::new("name")])
+        .paginated([1])
+        .pagination_mode(PaginationMode::Simple)
+        .records(|_, options| async move {
+            assert_eq!(options.pagination_mode, PaginationMode::Simple);
+            let rows = (options.page == 1)
+                .then(|| Record::new("oak".to_owned(), [("name", "Oak".into())]));
+            Ok(Records::simple(rows.into_iter().collect(), false))
+        });
+    let page = Page::new("settings").content([model, custom, simple]);
+    let app = table_app(Panel::new("admin").pages([page]));
+    app.scope(seed).await.unwrap();
+    let call = async |key: &str, method: &str, arguments: Value| {
+        app.post(common::PAGE)
+            .acting_as(&member(1, 7))
+            .json(common::call(key, method, arguments, json!({})))
+            .await
+    };
+    let first = call("model", "getRecords", json!({}))
+        .await
+        .assert_ok()
+        .json();
+    let cursor = first["result"]["nextCursor"].as_str().unwrap();
+    assert!(first["result"].get("cursor").is_none());
+    let next = call("model", "getRecords", json!({"cursor":cursor}))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(next["result"]["cursor"], cursor);
+    assert_eq!(next["result"]["records"][0]["key"], "4");
+    assert!(next["result"].get("total").is_none() && next["result"].get("page").is_none());
+    call("model", "openRecord", json!({"cursor":cursor, "key":"4"}))
+        .await
+        .assert_ok()
+        .assert_json_path("result", "/projects/4");
+    call("model", "openRecord", json!({"cursor":cursor, "key":"6"}))
+        .await
+        .assert_not_found();
+    call("custom", "getRecords", json!({"cursor": cursor}))
+        .await
+        .assert_status(422);
+    let first = call("custom", "getRecords", json!({}))
+        .await
+        .assert_ok()
+        .json();
+    let token = first["result"]["nextCursor"].as_str().unwrap();
+    assert_ne!(token, "after oak");
+    call("custom", "getRecords", json!({"cursor": token}))
+        .await
+        .assert_ok()
+        .assert_json_path("result.records.0.key", "elm");
+    call("simple", "getRecords", json!({"page": 5}))
+        .await
+        .assert_ok()
+        .assert_json_path("result.page", 1)
+        .assert_json_path("result.hasMore", false);
+    app.scope(async || {
+        db::table("projects")
+            .filter(db::col("id").is_in([1, 4, 5, 8]))
+            .delete()
+            .await
+    })
+    .await
+    .unwrap();
+    let refreshed = call("model", "getRecords", json!({"cursor":cursor}))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(refreshed["result"]["records"][0]["key"], "6");
+    assert!(refreshed["result"].get("cursor").is_none());
 }
 
 #[laravel::test]
@@ -1921,6 +2344,7 @@ async fn standalone_tables_filter_sort_and_page_fixed_and_contextual_queries() {
     let projects = |tenant| {
         Project::query()
             .filter(Project::organization_id.eq(tenant))
+            .distinct()
             .order_by(Project::budget)
     };
     let fixed = Table::new()
@@ -1933,25 +2357,29 @@ async fn standalone_tables_filter_sort_and_page_fixed_and_contextual_queries() {
             Ok(projects(user.organization_id))
         },
     );
-    let page = Page::new("settings").content([project_table(fixed), project_table(contextual)]);
+    let page = Page::new("settings").content([
+        project_table(fixed),
+        project_table(contextual),
+        project_table(Table::new().key("simple").query(projects(7)))
+            .pagination_mode(PaginationMode::Simple),
+        project_table(Table::new().key("cursor").query(projects(7)))
+            .pagination_mode(PaginationMode::Cursor),
+    ]);
     let app = table_app(Panel::new("admin").pages([page]));
     app.scope(async || {
         seed().await?;
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../../../conformance/query-table.json"))?;
         let user = member(1, 7);
-        for key in ["fixed", "contextual"] {
-            for case in &cases {
-                let response = app
-                    .post(common::PAGE)
-                    .acting_as(&user)
-                    .json(common::call(
-                        key,
-                        "getRecords",
-                        case["arguments"].clone(),
-                        json!({}),
-                    ))
-                    .await;
+        for case in &cases {
+            let keys = match case["mode"].as_str() {
+                Some(mode) => &[mode][..],
+                None => &["fixed", "contextual"][..],
+            };
+            for key in keys {
+                let arguments = case["arguments"].clone();
+                let call = common::call(key, "getRecords", arguments, json!({}));
+                let response = app.post(common::PAGE).acting_as(&user).json(call).await;
                 if let Some(status) = case["status"].as_u64() {
                     let response = response.assert_status(u16::try_from(status)?);
                     if let Some(field) = case["errorField"].as_str() {
@@ -1960,15 +2388,16 @@ async fn standalone_tables_filter_sort_and_page_fixed_and_contextual_queries() {
                     continue;
                 }
                 let result = &response.assert_ok().json()["result"];
-                assert_eq!(result["total"], case["total"]);
+                for field in ["total", "hasMore", "previousCursor", "nextCursor"] {
+                    assert_eq!(result.get(field), case.get(field));
+                }
+                if case["mode"] == "cursor" {
+                    assert!(result.get("page").is_none());
+                }
                 if let Some(labels) = case["indicators"].as_array() {
                     let actual = result["filterIndicators"].as_array().expect("indicators");
-                    assert!(
-                        actual
-                            .iter()
-                            .map(|indicator| &indicator["label"])
-                            .eq(labels)
-                    );
+                    let actual_labels = actual.iter().map(|indicator| &indicator["label"]);
+                    assert!(actual_labels.eq(labels));
                     if case["arguments"]["filters"]["cost"].get("from").is_some() {
                         assert_eq!(actual[1]["removeField"], "from");
                         assert_eq!(actual[2]["removable"], false);
@@ -2608,7 +3037,7 @@ async fn only_direct_bindings_infer_attributes_and_explicit_lists_override_table
         let page = projects.paginate(&()).filter("status", "open").await?;
         assert_eq!(page.per_page(), 2);
         assert_eq!(page.items()[0].key, 2);
-        assert_eq!(projects.paginate(&()).sort("name").await?.total(), 7);
+        assert_eq!(projects.paginate(&()).sort("name").await?.total(), Some(7));
         assert!(projects.paginate(&()).sort("budget").await.is_err());
         let page = projects.paginate(&()).list("plain").await?;
         assert_eq!(json!(page.items()[0].attributes), json!({"status":"open"}));
@@ -2789,7 +3218,7 @@ async fn shared_reads_apply_the_current_callers_access_to_each_panels_resource()
         let projects = cases["projects"].as_array().expect("projects");
         for case in cases["lists"].as_array().expect("lists") {
             let page = paginate(resource(case)?, &Access::from_case(case), case).await?;
-            assert_eq!(page.total(), case["total"], "{case}");
+            assert_eq!(page.total().expect("counted list"), case["total"], "{case}");
             let keys = page
                 .items()
                 .iter()
@@ -2902,7 +3331,7 @@ async fn the_resource_policy_runs_before_both_queries_and_the_record_policy_is_i
         };
         projects.authorize_view_any(&member).await?;
         assert!(projects.find(&member, 4).await?.is_none());
-        assert_eq!(projects.paginate(&member).await?.total(), 7);
+        assert_eq!(projects.paginate(&member).await?.total(), Some(7));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -3030,7 +3459,7 @@ async fn a_panel_uses_the_model_name_key_and_mapped_columns_and_keeps_earlier_re
             .paginate(&access)
             .filter(SalesRegion::name, "North")
             .await?;
-        assert_eq!(north.total(), 2);
+        assert_eq!(north.total(), Some(2));
         assert_eq!(north.items()[0].key, "US");
         assert!(regions.paginate(&access).sort("region_name").await.is_err());
         let regions = regions.paginate(&access).filter("name", "North").await?;
@@ -3143,7 +3572,7 @@ async fn filters_bind_uuid_keys_and_typed_columns_without_converting_text() {
                 .paginate(&())
                 .filter(name, reference.as_str())
                 .await?;
-            assert_eq!(page.total(), 1);
+            assert_eq!(page.total(), Some(1));
             assert_eq!(page.items()[0].key, key);
             assert!(
                 invoices
@@ -3170,13 +3599,13 @@ async fn filters_bind_uuid_keys_and_typed_columns_without_converting_text() {
             .paginate(&())
             .filter("invoice", key.simple().to_string())
             .await?;
-        assert_eq!(page.total(), 1);
+        assert_eq!(page.total(), Some(1));
         assert_eq!(page.items()[0].key, key);
         let remapped = invoices
             .paginate(&())
             .filter("reference", reference.as_str())
             .await?;
-        assert_eq!(remapped.total(), 1);
+        assert_eq!(remapped.total(), Some(1));
         assert_ne!(remapped.items()[0].key, key);
         assert!(
             invoices
@@ -3194,7 +3623,7 @@ async fn filters_bind_uuid_keys_and_typed_columns_without_converting_text() {
             .paginate(&())
             .filter("organization_id", reference)
             .await?;
-        assert_eq!(page.total(), 1);
+        assert_eq!(page.total(), Some(1));
         assert_eq!(page.items()[0].key, remapped.items()[0].key);
         Ok::<_, laravel::Error>(())
     })
@@ -3290,7 +3719,7 @@ async fn named_lists_and_lookups_work_independently_of_the_default_list() {
         );
         assert!(projects.paginate(&access).await.is_err());
         let active = projects.paginate(&access).list("active").await?;
-        assert_eq!(active.total(), 1);
+        assert_eq!(active.total(), Some(1));
         assert_eq!(active.items()[0].key, 1);
         let keys = projects.paginate(&access).list("keys").await?;
         assert_eq!(keys.items()[0].key, 3);
@@ -3343,7 +3772,7 @@ async fn named_lists_and_lookups_work_independently_of_the_default_list() {
         assert!(projects.paginate(&access).page(u64::MAX).await.is_err());
         let projects = projects.lists([]);
         assert!(projects.paginate(&access).list("active").await.is_err());
-        assert_eq!(projects.paginate(&access).await?.total(), 2);
+        assert_eq!(projects.paginate(&access).await?.total(), Some(2));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -3423,7 +3852,7 @@ async fn named_lists_resolve_inherited_sizes_sorts_and_options_for_each_caller()
             .paginate(&manager)
             .filter("status", "closed")
             .await?;
-        assert_eq!(closed.total(), 1);
+        assert_eq!(closed.total(), Some(1));
         let invalid = projects.paginate(&manager).list("invalid").per_page(5);
         assert!(invalid.await.is_err());
 
@@ -3700,7 +4129,7 @@ async fn select_filters_match_only_the_last_options_on_the_mapped_attribute() {
             .list(RecordList::new().filters([SelectFilter::new("name").options([("10", "Ten")])]));
         for value in [json!(10), json!("10")] {
             let page = regions.paginate(&()).filter("name", value).await?;
-            assert_eq!(page.total(), 1);
+            assert_eq!(page.total(), Some(1));
             assert_eq!(page.items()[0].key, "01");
         }
         Ok::<_, laravel::Error>(())
@@ -3763,7 +4192,7 @@ async fn named_lists_inherit_restrictions_and_can_amend_or_replace_filters_indep
             );
 
         let page = projects.paginate(&access).list("featured").await?;
-        assert_eq!(page.total(), 2);
+        assert_eq!(page.total(), Some(2));
         assert_eq!(page.per_page(), 2);
         assert_eq!([page.items()[0].key, page.items()[1].key], [6, 4]);
         let featured = projects
@@ -3806,7 +4235,7 @@ async fn named_lists_inherit_restrictions_and_can_amend_or_replace_filters_indep
             .list("by_name")
             .filter("name", "Oak")
             .await?;
-        assert_eq!(oak.total(), 3);
+        assert_eq!(oak.total(), Some(3));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -3902,14 +4331,14 @@ async fn replacing_a_query_cannot_drop_prior_restrictions_or_duplicate_joined_re
         let record = projects.find(&manager, 6).await?.expect("active");
         assert_eq!(json!(record.attributes), json!({"budget": 0}));
         let page = projects.paginate(&access).await?;
-        assert_eq!(page.total(), 2);
+        assert_eq!(page.total(), Some(2));
         assert_eq!(page.items()[0].key, 3);
         assert_eq!(json!(page.items()[0].attributes), json!({"name": "Elm"}));
 
         let joined = Resource::new(|| Project::query().cross_join("regions"))
             .list(RecordList::new().paginated([2]));
         let page = joined.paginate(&access).page(2).await?;
-        assert_eq!(page.total(), 7);
+        assert_eq!(page.total(), Some(7));
         assert_eq!([page.items()[0].key, page.items()[1].key], [3, 4]);
         Ok::<_, laravel::Error>(())
     })
@@ -4133,7 +4562,7 @@ async fn a_page_over_ten_thousand_tied_records_counts_once_and_loads_only_that_p
 
         assert_eq!(queries.load(Ordering::Relaxed), 2);
         assert_eq!(LOADED.load(Ordering::Relaxed), 25);
-        assert_eq!(page.total(), 3333);
+        assert_eq!(page.total(), Some(3333));
         let expected = (1..=10_000)
             .rev()
             .filter(|id| id % 2 == 1 && id % 3 != 0)

@@ -6,13 +6,14 @@ use filament::resources::filters::{Filter, SelectFilter};
 use filament::resources::{
     Attribute as ResourceAttribute, DataSource, DataSourceOptions, Record, RecordList, Resource,
 };
-use filament::tables::{Direction, TextColumn};
+use filament::tables::{Direction, PaginationMode, Records, TextColumn};
 use filament::{Attribute, Attributes, Context, Panel};
 use laravel::Application;
 use laravel::Enum;
 use laravel::auth::Access;
 use laravel::db::{self, Builder, values};
 use laravel::model::{BelongsTo, Users, model};
+use laravel::pagination::Paginator;
 use laravel::testing::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -145,6 +146,14 @@ fn projects() -> Resource<Project, User> {
                 .paginated([2, 5]),
         )
         .lists([
+            (
+                "simple",
+                RecordList::new().pagination_mode(PaginationMode::Simple),
+            ),
+            (
+                "cursor",
+                RecordList::new().pagination_mode(PaginationMode::Cursor),
+            ),
             ("active", RecordList::new().filter(Project::active.eq(true))),
             (
                 "assignable",
@@ -158,12 +167,14 @@ fn projects() -> Resource<Project, User> {
             ),
         ])
         .data_source(|source: DataSource<User>| {
-            source.lists(["active", "assignable"]).only((
-                Project::name,
-                Project::status,
-                Project::budget,
-                "organization.name",
-            ))
+            source
+                .lists(["active", "assignable", "simple", "cursor"])
+                .only((
+                    Project::name,
+                    Project::status,
+                    Project::budget,
+                    "organization.name",
+                ))
         })
 }
 
@@ -406,6 +417,144 @@ async fn data_reads_use_only_variants_and_explicit_related_values_but_keep_list_
         read("archive", json!({})).await["records"][0]["attributes"],
         json!({})
     );
+}
+
+#[laravel::test]
+async fn pagination_modes_bind_data_cursors_to_the_source_and_caller() {
+    let source = DataSource::new("countries")
+        .list(
+            RecordList::new()
+                .paginated([1])
+                .pagination_mode(PaginationMode::Cursor),
+        )
+        .records(|_, options| async move {
+            let (key, previous, next) = match options.list.cursor.as_deref() {
+                None => ("GB", None, Some("after GB".to_owned())),
+                Some("after GB") => ("ZA", Some("before ZA".to_owned()), None),
+                _ => panic!("unrecognized cursor"),
+            };
+            Ok(Records::cursor(
+                vec![Record::new(key.to_owned(), Map::new())],
+                previous,
+                next,
+            ))
+        });
+    let resource = scoped()
+        .attributes(ProjectAttribute::VARIANTS)
+        .table(|table| table.paginated([2]).pagination_mode(PaginationMode::Cursor))
+        .data_source(true);
+    let app = data_app(
+        Panel::new("admin").pages([]).resources([resource]),
+        Some(source),
+    );
+    app.scope(seed).await.unwrap();
+    let post =
+        async |path: &str, body: Value| app.post(path).acting_as(&member(1, 7)).json(body).await;
+    let countries = "/_data/countries";
+    let projects = "/admin/_data/projects";
+    let first = post(countries, json!({})).await.assert_ok().json();
+    let cursor = first["nextCursor"].as_str().unwrap();
+    assert_ne!(cursor, "after GB");
+    post(countries, json!({"cursor":cursor}))
+        .await
+        .assert_ok()
+        .assert_json_path("records.0.key", "ZA");
+    // This provider always returns a cursor page, even when asked for numbered results.
+    for request in [
+        json!({"options": {}}),
+        json!({"optionLabels": ["GB"]}),
+        json!({"key": "GB"}),
+    ] {
+        post(countries, request).await.assert_status(500);
+    }
+    app.post(countries)
+        .acting_as(&member(2, 7))
+        .json(json!({"cursor":cursor}))
+        .await
+        .assert_status(422);
+    post(projects, json!({"cursor":cursor}))
+        .await
+        .assert_status(422);
+    let first = post(projects, json!({"attributes":[], "sort":"name"}))
+        .await
+        .assert_ok()
+        .json();
+    let cursor = first["nextCursor"].as_str().unwrap();
+    post(
+        projects,
+        json!({"attributes":["name"], "cursor":cursor, "sort":"name"}),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("records.0.attributes.name", "Fir");
+    for request in [
+        json!({"cursor":null}),
+        json!({"cursor":cursor, "key":"1"}),
+        json!({"cursor":cursor, "options":{}}),
+    ] {
+        post(projects, request)
+            .await
+            .assert_status(422)
+            .assert_json_path("parameter", "cursor");
+    }
+}
+
+#[laravel::test]
+async fn pagination_modes_use_numbered_options_and_lookups_with_a_cursor_provider() {
+    let source = DataSource::new("cities")
+        .attributes(CountryAttribute::VARIANTS)
+        .record_title_attribute("name")
+        .list(
+            RecordList::new()
+                .paginated([1])
+                .pagination_mode(|_: &Context| PaginationMode::Cursor),
+        )
+        .records(|_, options| async move {
+            let cities = json!({"3": {"name": "Oslo"}, "5": {"name": "Oxford"}});
+            let mut rows = country_rows(cities.as_object().unwrap(), &options);
+            if options.list.pagination_mode == PaginationMode::Cursor {
+                rows.truncate(1);
+                return Ok(Records::cursor(rows, None, Some("after Oslo".to_owned())));
+            }
+            assert_eq!(options.list.pagination_mode, PaginationMode::Simple);
+            assert_eq!(options.list.cursor, None);
+            assert_eq!(options.list.per_page, 1);
+            let page = options.list.page;
+            if options.keys.is_some() {
+                let total = rows.len() as u64;
+                return Ok(Paginator::new(rows, total, 1, page).into());
+            }
+            let mut matches = rows.into_iter().skip(usize::try_from(page - 1).unwrap());
+            let rows = matches.next().into_iter().collect();
+            Ok(Records::simple(rows, matches.next().is_some()))
+        });
+    let app = data_app(Panel::new("admin").pages([]), Some(source));
+    let read = async |body: Value| {
+        app.post("/_data/cities")
+            .acting_as(&member(1, 7))
+            .json(body)
+            .await
+            .assert_ok()
+            .json()
+    };
+    let first = read(json!({})).await;
+    assert_eq!(first["records"][0]["key"], "3");
+    assert!(first["nextCursor"].is_string());
+    assert_eq!(
+        read(json!({"options": {"page": 1}})).await,
+        json!({"options": [{"value": "3", "label": "Oslo"}], "hasMore": true})
+    );
+    for options in [json!({"page": 2, "search": "O"}), json!({"search": "Ox"})] {
+        assert_eq!(
+            read(json!({"options": options})).await,
+            json!({"options": [{"value": "5", "label": "Oxford"}], "hasMore": false})
+        );
+    }
+    assert_eq!(
+        read(json!({"optionLabels": ["5"]})).await,
+        json!({"optionLabels": {"5": "Oxford"}})
+    );
+    assert_eq!(read(json!({"key": "5"})).await["record"]["key"], "5");
 }
 
 #[laravel::test]

@@ -8,7 +8,7 @@ use filament::forms::{Checkbox, Select, SelectOption, TextInput};
 use filament::query_builder::{EqualsOperator, TextConstraint};
 use filament::resources::filters::{BaseFilter, Filter, QueryBuilder, SelectFilter, TextFilter};
 use filament::resources::{Api, Attribute, AttributeGroup, RecordList, Resource};
-use filament::tables::TextColumn;
+use filament::tables::{PaginationMode, TextColumn};
 use filament::{Attribute as RecordAttribute, Attributes, Context, Panel};
 use laravel::Enum;
 use laravel::auth::{
@@ -166,6 +166,15 @@ impl Attributes for ProjectAttribute {
 }
 
 fn catalog() -> Resource<Project, Caller> {
+    let member_mode = |mode| {
+        move |caller: &Caller| {
+            if caller.role == "manager" {
+                PaginationMode::Default
+            } else {
+                mode
+            }
+        }
+    };
     Resource::new(Project::query)
         .slug("catalog")
         .modify_query_using(|caller: &Caller, query| {
@@ -198,11 +207,14 @@ fn catalog() -> Resource<Project, Caller> {
                     RecordList::new()
                         .only([Project::name, Project::status])
                         .paginated([1, 3])
+                        .pagination_mode(member_mode(PaginationMode::Simple))
                         .filters([SelectFilter::new(Project::status).options([("open", "Open")])]),
                 )
                 .lists(["active"])
-                .modify_list_using("active", |_, list| {
-                    list.only([Project::name]).paginated([2, 3])
+                .modify_list_using("active", move |_, list| {
+                    list.only([Project::name])
+                        .paginated([2, 3])
+                        .pagination_mode(member_mode(PaginationMode::Cursor))
                 })
                 .modify_list_using("summary", |_, _| panic!("unpublished list")),
         )
@@ -485,6 +497,100 @@ fn parameters(operation: &Value) -> BTreeMap<&str, &Value> {
 
 fn response_schema(operation: &Value) -> &Value {
     &operation["responses"]["200"]["content"][MEDIA_TYPE]["schema"]
+}
+
+#[laravel::test]
+async fn pagination_modes_on_http_and_open_api_come_only_from_lists_and_routes() {
+    let resource = projects()
+        .attributes([Attribute::new(Project::name)
+            .sortable(true)
+            .searchable(true)])
+        .table(|table| {
+            table
+                .columns([TextColumn::new(Project::name).sortable(true)])
+                .paginated([10])
+                .pagination_mode(|_: &Caller| panic!("not an API default"))
+        })
+        .list(RecordList::new().paginated([2, 5]))
+        .lists([
+            (
+                "simple",
+                RecordList::new().pagination_mode(PaginationMode::Simple),
+            ),
+            (
+                "recent",
+                RecordList::new().pagination_mode(PaginationMode::Simple),
+            ),
+        ])
+        .api(
+            Api::new()
+                .lists(["simple", "recent"])
+                .modify_list_using("recent", |_, list| {
+                    list.pagination_mode(|_: &Caller| PaginationMode::Cursor)
+                }),
+        );
+    let app = staff_api(resource);
+    app.scope(seed).await.unwrap();
+    let get = async |path: &str| app.get(path).token("manager").await;
+    let default = "/api/staff/projects";
+    let simple = "/api/staff/projects/lists/simple";
+    let recent = "/api/staff/projects/lists/recent";
+    get(default)
+        .await
+        .assert_ok()
+        .assert_json_path("meta", json!({"page":1,"perPage":2,"total":6}));
+    get(simple)
+        .await
+        .assert_ok()
+        .assert_json_path("meta", json!({"page":1,"perPage":2,"hasMore":true}));
+    let first = get(&format!("{recent}?sort=-name&fields[projects]="))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(first["data"][0]["attributes"], json!({}));
+    let cursor = first["meta"]["nextCursor"].as_str().unwrap();
+    let second = get(&format!("{recent}?sort=-name&page[cursor]={cursor}"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(second["data"][0]["id"], "1");
+    assert_eq!(second["data"][0]["attributes"]["name"], "Oak");
+    assert!(second["meta"]["previousCursor"].is_string());
+    assert!(second["meta"].get("page").is_none() && second["meta"].get("total").is_none());
+    get(&format!(
+        "{recent}?sort=-name&searchTerm=Oak&page[cursor]={cursor}"
+    ))
+    .await
+    .assert_status(400)
+    .assert_json_path("errors.0.source.parameter", "page[cursor]");
+    for (query, parameter) in [
+        ("page[number]=2", "page[number]"),
+        ("page[cursor]=bad", "page[cursor]"),
+    ] {
+        get(&format!("{recent}?{query}"))
+            .await
+            .assert_status(400)
+            .assert_json_path("errors.0.source.parameter", parameter);
+    }
+    let document = get("/api/staff/openapi.json").await.assert_ok().json();
+    for (path, names) in [
+        (default, ["page", "perPage", "total"]),
+        (simple, ["page", "perPage", "hasMore"]),
+        (recent, ["perPage", "previousCursor", "nextCursor"]),
+    ] {
+        let operation = &document["paths"][path]["get"];
+        let query = parameters(operation);
+        assert_eq!(query.contains_key("page[cursor]"), path == recent);
+        assert_eq!(query.contains_key("page[number]"), path != recent);
+        let meta = &response_schema(operation)["properties"]["meta"];
+        assert_eq!(meta["required"], json!(names));
+        if path == recent {
+            assert_eq!(
+                meta["properties"]["previousCursor"]["type"],
+                json!(["string", "null"])
+            );
+        }
+    }
 }
 
 #[laravel::test]

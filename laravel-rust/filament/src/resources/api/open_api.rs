@@ -21,6 +21,7 @@ use crate::forms::SelectOption;
 use crate::props::Prop;
 use crate::resources::filters::{BaseFilter, Filter, SelectFilter};
 use crate::resources::{Registration, ResolvedList, Resource, SelectedField};
+use crate::tables::PaginationMode;
 use crate::{Attribute, Context};
 
 pub(crate) async fn document(
@@ -165,21 +166,22 @@ pub(super) async fn paths<M: Model + Serialize, A: Send + Sync + 'static>(
                 } else {
                     "index".to_owned()
                 };
-                let (mut list, mut fields) =
-                    query.selection(&query.layers()?, Some(&is_json_api_member))?;
+                let layers = query.layers()?;
+                let (mut list, mut fields) = query.selection(&layers, Some(&is_json_api_member))?;
                 query
                     .authorize_fields(&mut list, &mut fields, context)
                     .await?;
-                (operation, Some(list), fields)
+                let mode = layers.pagination_mode(access);
+                (operation, Some((list, mode)), fields)
             }
         };
         let properties = properties(&fields).await?;
-        let is_list = list.is_some();
+        let mode = list.as_ref().map(|(_, mode)| *mode);
         let parameters =
             parameters(&path, slug, &properties, list, &fields, access, context).await?;
         let mut item = json!({"get": {"operationId": format!("{panel}.{slug}.{operation}")}});
         item["get"]["parameters"] = Value::Array(parameters);
-        item["get"]["responses"] = responses(slug, &properties, is_list);
+        item["get"]["responses"] = responses(slug, &properties, mode);
         paths.insert(path, item);
     }
 
@@ -478,7 +480,7 @@ async fn parameters<M: Model, A>(
     path: &str,
     slug: &str,
     properties: &Map<String, Value>,
-    list: Option<ResolvedList<A>>,
+    list: Option<(ResolvedList<A>, PaginationMode)>,
     fields: &[SelectedField<M>],
     access: &A,
     context: &Context,
@@ -491,7 +493,7 @@ async fn parameters<M: Model, A>(
             "schema": {"type": "array", "items": {"type": "string", "enum": properties.keys().collect::<Vec<_>>() }},
         }));
     }
-    let Some(list) = list else {
+    let Some((list, mode)) = list else {
         return Ok(parameters);
     };
     if !list.searchable(fields, access, context).await?.is_empty() {
@@ -565,11 +567,16 @@ async fn parameters<M: Model, A>(
         }
         parameters.push(json!({"name": "sort", "in": "query", "schema": schema}));
     }
-    page_parameters(&mut parameters, &list.sizes, list.size);
+    page_parameters(&mut parameters, &list.sizes, list.size, mode);
     Ok(parameters)
 }
 
-fn page_parameters(parameters: &mut Vec<Value>, options: &[u64], default_size: u64) {
+fn page_parameters(
+    parameters: &mut Vec<Value>,
+    options: &[u64],
+    default_size: u64,
+    mode: PaginationMode,
+) {
     let mut seen = BTreeSet::new();
     let sizes: Vec<_> = options
         .iter()
@@ -578,10 +585,14 @@ fn page_parameters(parameters: &mut Vec<Value>, options: &[u64], default_size: u
         .collect();
     let smallest = sizes.iter().copied().min().map_or(default_size, u64::from);
     let maximum = u64::from(u32::MAX).min(i64::MAX as u64 / smallest);
-    parameters.push(json!({
-        "name": "page[number]", "in": "query",
-        "schema": {"type": "integer", "minimum": 1, "maximum": maximum, "default": 1},
-    }));
+    parameters.push(if mode == PaginationMode::Cursor {
+        json!({"name": "page[cursor]", "in": "query", "schema": {"type": "string", "minLength": 1}})
+    } else {
+        json!({
+            "name": "page[number]", "in": "query",
+            "schema": {"type": "integer", "minimum": 1, "maximum": maximum, "default": 1},
+        })
+    });
     if !sizes.is_empty() {
         let mut schema = json!({"type": "integer", "enum": sizes});
         if let Ok(default) = u32::try_from(default_size) {
@@ -601,7 +612,7 @@ fn path_parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
-fn responses(slug: &str, properties: &Map<String, Value>, list: bool) -> Value {
+fn responses(slug: &str, properties: &Map<String, Value>, mode: Option<PaginationMode>) -> Value {
     let record = json!({
         "type": "object", "required": ["type", "id", "attributes"],
         "properties": {
@@ -609,18 +620,35 @@ fn responses(slug: &str, properties: &Map<String, Value>, list: bool) -> Value {
             "attributes": {"type": "object", "properties": properties, "additionalProperties": false},
         },
     });
-    let schema = if list {
+    let schema = if let Some(mode) = mode {
+        let mut meta = Map::new();
+        if mode != PaginationMode::Cursor {
+            meta.insert("page".to_owned(), json!({"type": "integer", "minimum": 1}));
+        }
+        meta.insert(
+            "perPage".to_owned(),
+            json!({"type": "integer", "minimum": 1}),
+        );
+        match mode {
+            PaginationMode::Default => {
+                meta.insert("total".to_owned(), json!({"type": "integer", "minimum": 0}));
+            }
+            PaginationMode::Simple => {
+                meta.insert("hasMore".to_owned(), json!({"type": "boolean"}));
+            }
+            PaginationMode::Cursor => {
+                for name in ["previousCursor", "nextCursor"] {
+                    meta.insert(name.to_owned(), json!({"type": ["string", "null"]}));
+                }
+            }
+        }
         json!({
             "type": "object", "required": ["data", "meta"],
             "properties": {
                 "data": {"type": "array", "items": record},
                 "meta": {
-                    "type": "object", "required": ["page", "perPage", "total"],
-                    "properties": {
-                        "page": {"type": "integer", "minimum": 1},
-                        "perPage": {"type": "integer", "minimum": 1},
-                        "total": {"type": "integer", "minimum": 0},
-                    },
+                    "type": "object", "required": meta.keys().collect::<Vec<_>>(),
+                    "properties": meta,
                 },
             },
         })

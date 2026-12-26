@@ -8,6 +8,7 @@ use Filament\Resources\Attribute;
 use Filament\Resources\DataRequest;
 use Filament\Resources\DataSource;
 use Filament\Resources\InvalidSelection;
+use Filament\Resources\ListSelection;
 use Filament\Resources\Record;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -116,7 +117,7 @@ trait HasDataSource
         abort_unless($request->list === null ? $source->hasDefaultList() : in_array($request->list, $source->getLists(), true), 404);
 
         if ($request->optionLabels !== null) {
-            [$query, $selection] = $this->listQuery($request->list, [], reads: $source, attributes: $offered);
+            [$query, $selection] = $this->listQuery($request->list, [], reads: $source, attributes: $offered, forOptions: true);
             // A list that leaves out the title labels its options by key.
             $title = isset($selection->attributes[(string) $title]) ? $title : null;
             $perPage = max($selection->pageOptions);
@@ -152,7 +153,7 @@ trait HasDataSource
         }
 
         if ($request->hasOptions) {
-            [$query, $selection] = $this->listQuery($request->list, [], page: $request->page, reads: $source, attributes: $offered);
+            [$query, $selection] = $this->listQuery($request->list, [], page: $request->page, reads: $source, attributes: $offered, forOptions: true);
             $title = isset($selection->attributes[(string) $title]) ? $title : null;
 
             if ($request->search !== null) {
@@ -178,13 +179,11 @@ trait HasDataSource
 
         [$query, $selection] = $this->listQuery($request->list, $request->filters, $request->sort, $request->direction, $request->page, $request->perPage, $source, $offered);
         $selection->attributes = $request->selectAttributes($selection->attributes);
-        $page = $this->paginateQuery($query, $selection, $request->page, validateInput: true);
+        $page = $this->paginateQuery($query, $selection, $request->page, true, $request->cursor, ['data', $this->getSlug(), $request->list]);
 
         return [
             'records' => array_map($this->dataRecord(...), $page->items()),
-            'page' => $page->currentPage(),
-            'perPage' => $page->perPage(),
-            'total' => $page->total(),
+            ...ListSelection::pagination($page),
         ];
     }
 

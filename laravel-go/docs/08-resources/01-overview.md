@@ -284,6 +284,21 @@ Use `WithoutPaginationPageOptions()` or `WithoutDefaultPaginationPageOption()` t
 
 Without an explicit default, Filament uses 10 if available or the first size otherwise. Zero values for `Page` and `PerPage` use the defaults.
 
+## Choosing a pagination mode
+
+To skip the count on a list, use `filament.PaginationModeSimple` for numbered requests or `filament.PaginationModeCursor` to read from a position in the sort order:
+
+```go
+import "github.com/filamentphp/filament-laravel-go"
+
+filament.NewRecordList().
+	PaginationMode(filament.PaginationModeCursor)
+```
+
+<DynamicSetting language="go" methods="PaginationMode()" expressions="none" />
+
+Pass `filament.PaginationModeDefault` to `PaginationMode()` to count matching records or use `WithoutPaginationMode()` to restore the inherited mode. Named lists inherit the default list's mode. The [HTTP API](api#reading-a-list) ignores modes set only on the table.
+
 ## Defining named lists
 
 Use `Lists(ProjectLists())` to name variations of the default list. For example, add a list of active projects:
@@ -343,10 +358,9 @@ import (
 	"context"
 
 	"github.com/filamentphp/filament-laravel-go"
-	"go.laravel.com/pagination"
 )
 
-func ActiveProjects(ctx context.Context, projects filament.ResourceReader) (*pagination.Paginator[filament.Record], error) {
+func ActiveProjects(ctx context.Context, projects filament.ResourceReader) (*filament.RecordPage, error) {
 	return projects.Paginate(ctx, filament.ListOptions{
 		List:      "active",
 		Filters:   map[string]any{"status": "open"},
@@ -357,9 +371,11 @@ func ActiveProjects(ctx context.Context, projects filament.ResourceReader) (*pag
 }
 ```
 
-Use `page.Items()` for the records and `page.Total()` for the number of matching records across all pages. `Paginate()` returns an error for unavailable lists, filters, sorts and page sizes.
+Use `page.Items()` for the records. `page.Total()` returns `(total, true)` for counted pagination and `(0, false)` otherwise. `page.CurrentPage()` returns `(number, true)` for counted and simple pagination, and `(0, false)` for cursor pagination.
 
-Use `errors.AsType[filament.InvalidSelection](err)` to identify an invalid `page`, `perPage`, `sort`, `direction` or `filters.{name}` separately from a configuration or callback error.
+With simple pagination, use `page.HasMorePages()` instead of `page.Total()`. With cursor pagination, if `cursor := page.NextCursor()` or `page.PreviousCursor()` is non-nil, set `options.Cursor = *cursor` instead of `Page`, keeping the same list, filters, sort and page size. A `nil` cursor means there's no page in that direction.
+
+Use `errors.AsType[filament.InvalidSelection](err)` to identify an invalid `page`, `perPage`, `cursor`, `sort`, `direction` or `filters.{name}` separately from a configuration or callback error.
 
 ## Reading records outside a request
 

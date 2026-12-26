@@ -26,12 +26,16 @@ import (
 
 func TestTableQueriesFilterSortAndPageEligibleModelsWithoutChangingTheBuilder(t *testing.T) {
 	var cases []struct {
-		Arguments  map[string]any
-		Keys       []string
-		Total      int
-		Status     int
-		ErrorField string
-		Indicators []string
+		Mode           filament.PaginationMode
+		HasMore        bool
+		PreviousCursor any
+		NextCursor     any
+		Arguments      map[string]any
+		Keys           []string
+		Total          int
+		Status         int
+		ErrorField     string
+		Indicators     []string
 	}
 	var fixture struct{ Projects []db.Values }
 	for path, target := range map[string]any{"query-table.json": &cases, "reads.json": &fixture} {
@@ -99,6 +103,7 @@ func TestTableQueriesFilterSortAndPageEligibleModelsWithoutChangingTheBuilder(t 
 			}
 
 			for _, test := range cases {
+				table.PaginationMode(test.Mode)
 				response := client.PostJSON(methodsURL, call("table", "getRecords", test.Arguments, nil))
 				if test.Status != 0 {
 					response.AssertStatus(test.Status)
@@ -108,8 +113,17 @@ func TestTableQueriesFilterSortAndPageEligibleModelsWithoutChangingTheBuilder(t 
 
 					continue
 				}
-				response.AssertOK().AssertJSONPath("result.total", test.Total).AssertJSONCount("result.columns", 2).
+				response.AssertOK().AssertJSONCount("result.columns", 2).
 					AssertJSONCount("result.records", len(test.Keys))
+				switch test.Mode {
+				case filament.PaginationModeSimple:
+					response.AssertJSONMissingPath("result.total").AssertJSONPath("result.hasMore", test.HasMore)
+				case filament.PaginationModeCursor:
+					response.AssertJSONMissingPath("result.total").AssertJSONMissingPath("result.page").AssertJSONMissingPath("result.hasMore").
+						AssertJSONPath("result.previousCursor", test.PreviousCursor).AssertJSONPath("result.nextCursor", test.NextCursor)
+				default:
+					response.AssertJSONPath("result.total", test.Total).AssertJSONMissingPath("result.hasMore")
+				}
 				for index, key := range test.Keys {
 					response.AssertJSONPath(fmt.Sprintf("result.records.%d.key", index), key)
 				}
@@ -160,9 +174,10 @@ func TestTableQueriesKeepTheSourceConnectionAndFilterEveryBranchBeforePagination
 	}
 	query := model.Query[project]().On(archive).Join("projects as peers", "peers.status", "=", "status").
 		WhereEq("organization_id", 7).OrWhereEq("organization_id", 9).OrderBy("id")
-	client := newPage(t, tables.NewTable().Query[project](query).
+	table := tables.NewTable().Query[project](query).
 		Columns(tables.NewTextColumn("name"), tables.NewTextColumn("status")).
-		Filters([]filament.ListFilter{filters.NewTextFilter("status"), filters.NewQueryBuilder()}).DefaultSort("name").Paginated(1))
+		Filters([]filament.ListFilter{filters.NewTextFilter("status"), filters.NewQueryBuilder()}).DefaultSort("name").Paginated(1)
+	client := newPage(t, table)
 	if err := model.Create(client.Context(), &project{ID: 3, Name: "Current", Status: "open", OrganizationID: 7}); err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +190,14 @@ func TestTableQueriesKeepTheSourceConnectionAndFilterEveryBranchBeforePagination
 			map[string]any{"constraint": "status", "operator": "isFilled.inverse"},
 		}},
 	}}, nil)).AssertOK().AssertJSONPath("result.total", 1).AssertJSONPath("result.records.0.cells.0.props.state", "Oak")
+
+	client = newPage(t, table.PaginationMode(filament.PaginationModeCursor))
+	arguments := map[string]any{"filters": map[string]string{"status": "open"}}
+	first := client.PostJSON(methodsURL, call("table", "getRecords", arguments, nil)).AssertOK().
+		AssertJSONPath("result.records.0.cells.0.props.state", "Ash").JSON[map[string]any]()
+	arguments["cursor"] = first["result"].(map[string]any)["nextCursor"]
+	client.PostJSON(methodsURL, call("table", "getRecords", arguments, nil)).AssertOK().
+		AssertJSONPath("result.records.0.cells.0.props.state", "Oak").AssertJSONPath("result.nextCursor", nil)
 }
 
 func TestTableQueriesCanPageModelsWithPostgreSQLJSONColumns(t *testing.T) {

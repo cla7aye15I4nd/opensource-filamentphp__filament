@@ -27,6 +27,7 @@ class DataRequest
         public readonly string $direction = 'asc',
         public readonly int $page = 1,
         public readonly ?int $perPage = null,
+        public readonly ?string $cursor = null,
         public readonly bool $hasOptions = false,
         public readonly ?string $search = null,
         public readonly ?array $optionLabels = null,
@@ -42,7 +43,7 @@ class DataRequest
         }
 
         foreach (array_keys($body) as $name) {
-            if (! in_array($name, ['key', 'list', 'attributes', 'filters', 'sort', 'direction', 'page', 'perPage', 'options', 'optionLabels'], true)) {
+            if (! in_array($name, ['key', 'list', 'attributes', 'filters', 'sort', 'direction', 'page', 'perPage', 'cursor', 'options', 'optionLabels'], true)) {
                 throw new InvalidSelection((string) $name);
             }
         }
@@ -51,6 +52,15 @@ class DataRequest
         $isLookup = array_key_exists('key', $body);
         $hasOptions = array_key_exists('options', $body);
         $hasLabels = array_key_exists('optionLabels', $body);
+        $cursor = null;
+
+        if (array_key_exists('cursor', $body)) {
+            $cursor = $body['cursor'];
+
+            if ($isLookup || $hasOptions || $hasLabels || ! is_string($cursor) || ($cursor === '')) {
+                throw new InvalidSelection('cursor');
+            }
+        }
 
         if (($isLookup + $hasOptions + $hasLabels) > 1) {
             throw new InvalidSelection($isLookup ? 'key' : 'options');
@@ -181,6 +191,7 @@ class DataRequest
             direction: $direction,
             page: $page,
             perPage: $perPage,
+            cursor: $cursor,
             hasOptions: $hasOptions,
             search: $search,
             optionLabels: $labels,

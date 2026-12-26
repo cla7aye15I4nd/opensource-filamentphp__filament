@@ -112,7 +112,8 @@ func (r *Resource[T]) readData(ctx context.Context, source DataSource, request d
 	}
 	read := source.listRead(request.list)
 	read.offered = offered
-	options := ListOptions{List: request.list, Filters: request.filters, Sort: request.sort, Direction: request.direction, Page: request.page, PerPage: request.perPage}
+	read.optionRead = request.options || request.optionLabels != nil
+	options := ListOptions{List: request.list, Filters: request.filters, Sort: request.sort, Direction: request.direction, Page: request.page, PerPage: request.perPage, Cursor: request.cursor}
 	if request.options || request.optionLabels != nil {
 		options = ListOptions{List: request.list, Page: request.page}
 	}
@@ -120,7 +121,7 @@ func (r *Resource[T]) readData(ctx context.Context, source DataSource, request d
 	if err != nil {
 		return nil, err
 	}
-	query, err := r.query(ctx, nil, selection.definition.modifiers)
+	query, err := r.query(ctx, nil, selection.definition.modifiers, selection.mode)
 	if err != nil {
 		return nil, err
 	}
@@ -168,12 +169,12 @@ func (r *Resource[T]) readData(ctx context.Context, source DataSource, request d
 			query = query.OrderBy(offered[title].Column)
 		}
 		selection.fields = pickFields(offered, titleFields)
-		rows, total, err := r.dataPage(ctx, query, selection)
+		rows, _, err := r.dataPage(ctx, query, selection)
 		if err != nil {
 			return nil, err
 		}
 
-		return dataOptions(rows, title, selection.options, total), nil
+		return dataOptions(rows, title, selection.hasMore), nil
 	}
 
 	names, err := request.selectAttributes(orderedFields(selection.fields))
@@ -186,7 +187,7 @@ func (r *Resource[T]) readData(ctx context.Context, source DataSource, request d
 		return nil, err
 	}
 
-	return dataPageResponse(rows, names, selection.options, total), nil
+	return dataPageResponse(rows, names, selection, total), nil
 }
 
 // dataSourceFields offers the attribute cases, plus any related values the source names.
@@ -246,6 +247,31 @@ func (r *Resource[T]) dataPage(ctx context.Context, query *model.Builder[T], sel
 				columns = append(columns, field.Column)
 			}
 		}
+	}
+	if selection.mode != PaginationModeDefault {
+		if sort := selection.options.Sort; sort != "" && !slices.Contains(columns, sort) {
+			columns = append(columns, sort)
+		}
+		models, err := selection.loadUncounted(ctx, query, r.key.Column, func(bounded *model.Builder[T]) ([]T, error) {
+			return bounded.Select(columns...).Get[T](ctx)
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		positions, err := selection.positions(models, r.key)
+		if err != nil {
+			return nil, 0, err
+		}
+		rows, err := r.dataRecords(ctx, models, selection.fields)
+		if err != nil {
+			return nil, 0, err
+		}
+		result, err := selection.finishPage(ctx, rows, positions)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		return result.Items(), 0, nil
 	}
 	results, err := query.Select(columns...).PaginateFunc(ctx, page, func(_ context.Context, bounded *db.Query) ([]Record, error) {
 		models, err := bounded.Get[T](ctx)

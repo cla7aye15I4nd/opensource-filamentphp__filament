@@ -33,6 +33,16 @@ const rootView = `<!DOCTYPE html>
 <body>{{.Body}}</body>
 </html>`
 
+func recordTotal(t testing.TB, page *filament.RecordPage) int {
+	t.Helper()
+	total, counted := page.Total()
+	if !counted {
+		t.Fatal("want a counted page")
+	}
+
+	return total
+}
+
 // newClient returns a test client for an app with these packages installed.
 func newClient(t testing.TB, packages ...laravel.Package) *laraveltest.Client {
 	t.Helper()

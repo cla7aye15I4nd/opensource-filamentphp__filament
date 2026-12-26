@@ -26,9 +26,9 @@ type Table struct {
 	columns          []Column
 	defaults         RecordList
 	resource         func(*Context) (ResourceReader, error)
-	query            func(*Context, listRead, ListOptions) (*pagination.Paginator[Record], *resolvedList, error)
+	query            func(*Context, listRead, ListOptions) (*RecordPage, *resolvedList, error)
 	checkFilters     func([]ListFilter) error
-	records          func(*Context, ListOptions) (*pagination.Paginator[Record], error)
+	records          func(*Context, *resolvedList) (*RecordPage, error)
 	paginatedRecords bool
 	recordURL        func(*Context, Record) (string, error)
 	emptyState       func(*Context, *EmptyState) (Component, error)
@@ -36,11 +36,14 @@ type Table struct {
 	emptyHeading     *Prop[string]
 	// pluralModelLabel names the records in the default empty state heading.
 	pluralModelLabel string
-	// list names the resource list a resource's table displays, for inspection.
+	// list identifies the resource list for inspection and cursor validation.
 	list *tableList
 }
 
-type tableList struct{ slug, name string }
+type tableList struct {
+	slug, name     string
+	paginationMode func(context.Context) (PaginationMode, error)
+}
 
 // NewTable starts a table without a data source.
 func NewTable() *Table {
@@ -75,7 +78,7 @@ func (t *Table) Query[T any, V *model.Builder[T] | func(*Context) (*model.Builde
 	}
 	source := NewProp[*model.Builder[T]](query)
 	t.checkFilters = checkFilterModels[T]
-	t.query = func(ctx *Context, read listRead, request ListOptions) (*pagination.Paginator[Record], *resolvedList, error) {
+	t.query = func(ctx *Context, read listRead, request ListOptions) (*RecordPage, *resolvedList, error) {
 		scope, err := source.Resolve(ctx)
 		if err != nil {
 			return nil, nil, err
@@ -84,7 +87,7 @@ func (t *Table) Query[T any, V *model.Builder[T] | func(*Context) (*model.Builde
 			return nil, nil, errors.New("filament: expected a table query, not nil")
 		}
 
-		return tablePage(ctx, scope, nil, read.table.defaults.only, read, request)
+		return tablePage(ctx, scope, nil, nil, read.table.defaults.only, read, request)
 	}
 
 	return t
@@ -99,20 +102,24 @@ func (t *Table) WithoutQuery() *Table {
 
 // Records loads a standalone table. Apply the resolved filters and order,
 // returning a paginator for paginated tables and a slice otherwise.
-func (t *Table) Records[T []Record | *pagination.Paginator[Record]](load func(ctx *Context, options ListOptions) (T, error)) *Table {
+func (t *Table) Records[F recordProvider[ListOptions]](load F) *Table {
 	if load == nil {
 		panic("filament: Records takes a callback, not nil")
 	}
-	switch callback := any(load).(type) {
-	case func(*Context, ListOptions) (*pagination.Paginator[Record], error):
-		t.records, t.paginatedRecords = callback, true
-	case func(*Context, ListOptions) ([]Record, error):
-		t.paginatedRecords = false
-		t.records = func(ctx *Context, options ListOptions) (*pagination.Paginator[Record], error) {
-			rows, err := callback(ctx, options)
-
-			return pagination.New(rows, len(rows), pagination.Page{Number: 1, Size: options.PerPage}), err
+	_, all := any(load).(func(*Context, ListOptions) ([]Record, error))
+	t.paginatedRecords = !all
+	t.records = func(ctx *Context, selection *resolvedList) (*RecordPage, error) {
+		options := selection.options
+		options.Cursor, options.PaginationMode = selection.position.Native, selection.mode
+		rows, page, err := loadRecords(ctx, options, load)
+		if err != nil {
+			return nil, err
 		}
+		if page == nil {
+			page = pagination.New(rows, len(rows), pagination.Page{Number: 1, Size: options.PerPage})
+		}
+
+		return customPage(ctx, selection, page)
 	}
 
 	return t
@@ -163,6 +170,23 @@ func (t *Table) DefaultSortDirection[V db.Direction | func(context.Context) (db.
 // Paginated sets the permitted page sizes.
 func (t *Table) Paginated(sizes ...int) *Table {
 	return t.PaginationPageOptions(sizes)
+}
+
+// PaginationMode selects counted, simple or cursor pagination for each read.
+func (t *Table) PaginationMode[V PaginationMode | func(context.Context) (PaginationMode, error)](mode V) *Table {
+	t.defaults.PaginationMode(mode)
+
+	return t
+}
+
+// WithoutPaginationMode removes the table's pagination mode.
+func (t *Table) WithoutPaginationMode() *Table {
+	t.defaults.WithoutPaginationMode()
+	if t.list != nil {
+		t.defaults.paginationMode = t.list.paginationMode
+	}
+
+	return t
 }
 
 // PaginationPageOptions accepts fixed page sizes or a callback for each read.
@@ -282,6 +306,7 @@ type tableArguments struct {
 	Direction *string        `json:"direction"`
 	Page      *int           `json:"page"`
 	PerPage   *int           `json:"perPage"`
+	Cursor    *string        `json:"cursor"`
 	Key       string         `json:"key,omitempty"`
 }
 
@@ -355,6 +380,12 @@ func (t *Table) boundAttributes() []ResourceAttribute {
 
 func (a tableArguments) options() (ListOptions, error) {
 	options := ListOptions{Filters: a.Filters}
+	if a.Cursor != nil {
+		if *a.Cursor == "" {
+			return options, InvalidSelection("cursor")
+		}
+		options.Cursor = *a.Cursor
+	}
 	maps.DeleteFunc(options.Filters, func(_ string, value any) bool { return value == nil || value == "" })
 	if a.Sort != nil {
 		if *a.Sort == "" {
@@ -396,8 +427,11 @@ func (t *Table) read(ctx *Context, arguments tableArguments, operation tableRead
 		return nil, wire.InvalidArguments("arguments", "The table selection is invalid.")
 	}
 	page, selection, err := t.load(ctx, request, operation != openRecord)
-	if err == nil && operation == getRecords && page != nil && request.Page > 1 && len(page.Items()) == 0 {
-		if last := max(1, (page.Total()-1)/selection.options.PerPage+1); request.Page > last {
+	if err == nil && operation == getRecords && page != nil && (request.Page > 1 || request.Cursor != "") && len(page.Items()) == 0 {
+		if selection.mode != PaginationModeDefault {
+			request.Page, request.Cursor = 1, ""
+			page, selection, err = t.load(ctx, request, true)
+		} else if last := max(1, (page.total-1)/selection.options.PerPage+1); request.Page > last {
 			request.Page = last
 			page, selection, err = t.load(ctx, request, true)
 		}
@@ -437,7 +471,7 @@ func (t *Table) read(ctx *Context, arguments tableArguments, operation tableRead
 		return url, err
 	}
 
-	props, err := t.props(ctx, request, selection, rows, identities, page.Total())
+	props, err := t.props(ctx, request, selection, rows, identities, page.metadata())
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +497,7 @@ func (t *Table) recordKey(key any) (string, error) {
 	return keys.String(value), nil
 }
 
-func (t *Table) load(ctx *Context, request ListOptions, controls bool) (*pagination.Paginator[Record], *resolvedList, error) {
+func (t *Table) load(ctx *Context, request ListOptions, controls bool) (*RecordPage, *resolvedList, error) {
 	read := listRead{table: t, controls: controls}
 	if t.query != nil {
 		return t.query(ctx, read, request)
@@ -486,13 +520,16 @@ func (t *Table) load(ctx *Context, request ListOptions, controls bool) (*paginat
 		if request.Page > 1 {
 			return nil, nil, InvalidSelection("page")
 		}
-		defaults.Paginated(10)
+		defaults.Paginated(10).WithoutPaginationMode()
 	}
 	selection, err := defaults.resolve(ctx, request, fields, read)
 	if err != nil {
 		return nil, nil, err
 	}
-	page, err := t.records(ctx.Clone(), selection.options)
+	if err := selection.resolveCursor(ctx, selection.tableCursorSource(ctx, t)); err != nil {
+		return nil, nil, err
+	}
+	page, err := t.records(ctx.Clone(), selection)
 	if !t.paginatedRecords {
 		selection.sizes = []int{}
 	}
@@ -500,7 +537,7 @@ func (t *Table) load(ctx *Context, request ListOptions, controls bool) (*paginat
 	return page, selection, err
 }
 
-func (t *Table) props(ctx *Context, request ListOptions, selection *resolvedList, rows []Record, identities []string, total int) (map[string]any, error) {
+func (t *Table) props(ctx *Context, request ListOptions, selection *resolvedList, rows []Record, identities []string, metadata map[string]any) (map[string]any, error) {
 	state := NewFormState(selection.appliedFilters)
 	controls, err := resolveTree(NewSchema(selection.controls...), nil, resolveMode{live: true, direct: true, ctx: ctx.Context, state: state})
 	if err != nil {
@@ -542,9 +579,12 @@ func (t *Table) props(ctx *Context, request ListOptions, selection *resolvedList
 		"columns": headers, "records": records, "filters": filters,
 		"appliedFilters": selection.appliedFilters,
 		"sort":           wire.TextOrNull(request.Sort), "direction": cmp.Or(request.Direction, "asc"),
-		"page": selection.options.Page, "perPage": selection.options.PerPage,
-		"paginationPageOptions": selection.sizes, "total": total,
-		"hasRecordUrl": t.recordURL != nil,
+		"paginationPageOptions": selection.sizes,
+		"hasRecordUrl":          t.recordURL != nil,
+	}
+	maps.Copy(props, metadata)
+	if request.Cursor != "" {
+		props["cursor"] = request.Cursor
 	}
 	if len(selection.filterForms) > 0 {
 		props["filterForms"] = selection.filterForms

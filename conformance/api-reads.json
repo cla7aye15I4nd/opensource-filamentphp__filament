@@ -10,6 +10,25 @@
     { "path": "/api/staff/table-only", "status": 404, "unmatched": true },
     { "path": "/api/staff/table-only/1", "status": 404, "unmatched": true },
     {
+        "path": "/api/staff/catalog?fields[catalog]=name",
+        "caller": "member",
+        "status": 200,
+        "json": {
+            "data": [{ "type": "catalog", "id": "1", "attributes": { "name": "Oak" } }],
+            "meta": { "page": 1, "perPage": 1, "hasMore": true }
+        }
+    },
+    {
+        "path": "/api/staff/catalog/lists/active?searchTerm=Fir",
+        "caller": "member",
+        "status": 200,
+        "json": {
+            "data": [{ "type": "catalog", "id": "4", "attributes": { "name": "Fir" } }],
+            "meta": { "perPage": 2, "previousCursor": null, "nextCursor": null }
+        }
+    },
+    { "path": "/api/staff/catalog/lists/active?page[cursor]=bad", "caller": "member", "status": 400, "field": "page[cursor]" },
+    {
         "path": "/api/staff/catalog?searchTerm=fIr+closed&fields[catalog]=name",
         "status": 200,
         "json": {

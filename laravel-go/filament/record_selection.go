@@ -206,10 +206,10 @@ func (r *Resource[T]) selectionList(ctx context.Context, request ListOptions, fi
 }
 
 func (r *Resource[T]) selectionQuery(ctx context.Context, list *resolvedList) (*model.Builder[T], error) {
-	query, err := r.query(ctx, nil, list.definition.modifiers)
+	query, err := r.query(ctx, nil, list.definition.modifiers, PaginationModeDefault)
 	if err != nil {
 		return nil, err
 	}
 
-	return list.filteredQuery(ctx, query, r.key.Column)
+	return list.filteredQuery(ctx, query, r.key.Column, PaginationModeDefault)
 }

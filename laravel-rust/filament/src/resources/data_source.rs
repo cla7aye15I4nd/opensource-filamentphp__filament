@@ -16,12 +16,12 @@ use serde_json::{Map, Value, json};
 use super::reads::{Reads, read_builders};
 use super::record_list::{DataListRequest, DataSelection};
 use super::{
-    Attribute, AttributeName, Attributes, DisplayPlan, ListLayers, Paginate, Record, RecordList,
-    Resource, SelectedField, project, request_user, valid_segment,
+    Attribute, AttributeName, Attributes, DisplayPlan, ListLayers, Paginate, Pagination, Record,
+    RecordList, Resource, SelectedField, project, request_user, valid_segment,
 };
 use crate::forms::{BoxFuture, CallbackFuture};
 use crate::panel::{MAX_METHOD_BODY, Settings};
-use crate::tables::{Direction, ListOptions, Records};
+use crate::tables::{Direction, ListOptions, PaginationMode, Records};
 use crate::{Context, Panel};
 pub(crate) use request::DataRequest;
 
@@ -47,7 +47,7 @@ read_builders!(DataSource);
 /// What a standalone source's [`records()`](DataSource::records) loads for one read.
 #[derive(Debug)]
 pub struct DataSourceOptions {
-    /// The validated filters, sort and page, as a table's `records()` receives them.
+    /// The validated filters, sort and page. Options and lookups use [`PaginationMode::Simple`].
     pub list: ListOptions,
     /// The text an options request matches against the record title.
     pub search: Option<String>,
@@ -87,8 +87,9 @@ impl DataSource {
         self
     }
 
-    /// Loads the records for each read. Return all matching rows as a `Vec`, or a
-    /// `Paginator` containing only the requested page and the total count.
+    /// Loads all matching rows as a `Vec` for counted pagination, or one page
+    /// matching the configured pagination mode. For options and lookups, return
+    /// a numbered page or all matches.
     #[must_use]
     pub fn records<Fut, R: Into<Records>>(
         mut self,
@@ -254,18 +255,29 @@ impl DataSource {
             .await?;
         let attributes = request.select_attributes(&selection.attributes)?;
         let per_page = selection.per_page;
-        let (rows, total) = self
+        let mode = if request.has_options {
+            PaginationMode::Simple
+        } else {
+            layers.pagination_mode(context)
+        };
+        let mut list = ListOptions {
+            filters: selection.filters,
+            sort: selection.sort,
+            direction: selection.direction,
+            pagination_mode: mode,
+            page: request.page,
+            per_page,
+            cursor: request.cursor,
+        };
+        let scope = list
+            .resolve_cursor(context, json!(["source", self.name]))
+            .await?;
+        let (rows, mut pagination) = self
             .fetch(
                 context,
                 &offered,
                 DataSourceOptions {
-                    list: ListOptions {
-                        filters: selection.filters,
-                        sort: selection.sort,
-                        direction: selection.direction,
-                        page: request.page,
-                        per_page,
-                    },
+                    list,
                     search: request.search.clone(),
                     keys: None,
                 },
@@ -279,9 +291,10 @@ impl DataSource {
                 .collect();
             return Ok(json!({
                 "options": options,
-                "hasMore": request.page.saturating_mul(per_page) < total,
+                "hasMore": pagination.has_more(request.page, per_page),
             }));
         }
+        pagination.custom(mode, &scope)?;
         let records: Vec<_> = rows
             .into_iter()
             .map(|mut record| {
@@ -291,12 +304,10 @@ impl DataSource {
                 data_record(&record)
             })
             .collect();
-        Ok(json!({
-            "records": records,
-            "page": request.page,
-            "perPage": per_page,
-            "total": total,
-        }))
+        let mut response = json!({});
+        response["records"] = Value::Array(records);
+        pagination.append_to(&mut response, request.page, per_page);
+        Ok(response)
     }
 
     /// Loads the records, each keeping only the offered values the caller may view for it.
@@ -305,14 +316,23 @@ impl DataSource {
         context: &Context,
         offered: &Cases,
         options: DataSourceOptions,
-    ) -> laravel::Result<(Vec<Record<String>>, u64)> {
+    ) -> laravel::Result<(Vec<Record<String>>, Pagination)> {
         let (page, per_page) = (options.list.page, options.list.per_page);
+        let mode = options.list.pagination_mode;
         let keys = options.keys.clone();
         let load = self
             .records
             .as_ref()
             .ok_or_else(|| laravel::Error::msg("a standalone data source needs records"))?;
-        let Records { mut rows, total } = load(context.clone(), options).await?;
+        let Records {
+            mut rows,
+            pagination,
+        } = load(context.clone(), options).await?;
+        if mode != PaginationMode::Cursor && matches!(pagination, Some(Pagination::Cursor { .. })) {
+            return Err(laravel::Error::msg(
+                "return a cursor paginator only for cursor lists",
+            ));
+        }
         let mut seen = BTreeSet::new();
         if rows
             .iter()
@@ -325,14 +345,17 @@ impl DataSource {
         if let Some(keys) = &keys {
             rows.retain(|record| keys.contains(&record.key));
         }
-        let (mut rows, total) = if let Some(total) = total {
-            (rows, total)
+        let (mut rows, pagination) = if let Some(pagination) = pagination {
+            (rows, pagination)
         } else {
             // Without a paginator, the callback returned every matching record.
             let total = rows.len() as u64;
             let skip = usize::try_from((page - 1).saturating_mul(per_page)).unwrap_or(usize::MAX);
             let take = usize::try_from(per_page).unwrap_or(usize::MAX);
-            (rows.into_iter().skip(skip).take(take).collect(), total)
+            (
+                rows.into_iter().skip(skip).take(take).collect(),
+                Pagination::Counted(total),
+            )
         };
         for record in &mut rows {
             // Each view decision receives the whole row as its record.
@@ -349,7 +372,7 @@ impl DataSource {
                 .attributes
                 .retain(|name, _| viewable.contains(name.as_str()));
         }
-        Ok((rows, total))
+        Ok((rows, pagination))
     }
 }
 
@@ -669,6 +692,7 @@ impl<M: Model + Serialize, A: Send + Sync + 'static> Resource<M, A> {
                     attributes: &readable,
                     keys,
                     title,
+                    options: request.has_options || request.option_labels.is_some(),
                 });
             match &request.list {
                 Some(name) => query.list(name.clone()),
@@ -745,11 +769,14 @@ impl<M: Model + Serialize, A: Send + Sync + 'static> Resource<M, A> {
                 .collect();
             return Ok(json!({
                 "options": options,
-                "hasMore": page.current_page().saturating_mul(page.per_page()) < page.total(),
+                "hasMore": page.has_more_pages(),
             }));
         }
 
         let mut query = paginate(None, None).page(request.page);
+        if let Some(cursor) = &request.cursor {
+            query = query.cursor(cursor);
+        }
         if let Some(size) = request.per_page {
             query = query.per_page(size);
         }
@@ -804,12 +831,11 @@ impl<M: Model + Serialize, A: Send + Sync + 'static> Resource<M, A> {
             .iter()
             .map(|record| ordered(record, &attributes))
             .collect();
-        Ok(json!({
-            "records": records,
-            "page": page.current_page(),
-            "perPage": page.per_page(),
-            "total": page.total(),
-        }))
+        let mut response = json!({});
+        response["records"] = Value::Array(records);
+        page.pagination
+            .append_to(&mut response, page.page, page.size);
+        Ok(response)
     }
 }
 
@@ -857,7 +883,9 @@ fn options(page: u64, per_page: u64, keys: Option<Vec<String>>) -> DataSourceOpt
             filters: Map::new(),
             sort: None,
             direction: Direction::Asc,
+            pagination_mode: PaginationMode::Simple,
             page,
+            cursor: None,
             per_page,
         },
         search: None,

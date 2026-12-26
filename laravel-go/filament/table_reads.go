@@ -14,6 +14,21 @@ import (
 	"go.laravel.com/pagination"
 )
 
+func (s *resolvedList) tableCursorSource(ctx *Context, table *Table) []any {
+	if s.mode != PaginationModeCursor {
+		return nil
+	}
+	source := []any{"table", ctx.where.key}
+	if table.list != nil {
+		source = append(source, table.list.slug, table.list.name)
+	}
+	if request := ctx.Request(); request != nil {
+		source = append(source, request.URL.Path, memoOf(ctx).surfacePath)
+	}
+
+	return source
+}
+
 func (s *resolvedList) recordFor(record Record, name string) Record {
 	if len(s.inputs) == 0 {
 		return record
@@ -43,7 +58,7 @@ func readColumns(key string, fields map[string]resourceField) []string {
 	return columns
 }
 
-func tablePage[T any](ctx *Context, query *model.Builder[T], resource *Resource[T], only []string, read listRead, request ListOptions) (*pagination.Paginator[Record], *resolvedList, error) {
+func tablePage[T any](ctx *Context, query *model.Builder[T], resource *Resource[T], list *RecordList, only []string, read listRead, request ListOptions) (*RecordPage, *resolvedList, error) {
 	table := read.table
 	requested := map[string]*Attribute{}
 	bound := map[string]bool{}
@@ -121,13 +136,29 @@ func tablePage[T any](ctx *Context, query *model.Builder[T], resource *Resource[
 		return nil, nil, err
 	}
 	selection.inputs = inputs
+	selection.source = selection.tableCursorSource(ctx, table)
+	if resource != nil {
+		query, err = resource.query(ctx, nil, list.modifiers, selection.mode)
+		if err != nil {
+			return nil, nil, err
+		}
+		query, err = applyListConditions(ctx, query, list.conditions)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	key, _ := modelKey[T]()
 	// Select leaves the model builder, losing With and On. Only project an
 	// untouched standalone builder: Laravel doesn't expose those settings.
 	// tenantquery:allow model.Query: Compare with a fresh builder without executing it.
 	if resource == nil && !reflect.DeepEqual(query, model.Query[T]()) {
-		// Count each joined model once without comparing columns such as PostgreSQL JSON.
-		query = query.Reorder().GroupBy(key.Column)
+		// Deduplicate joined models without comparing JSON. Match the cursor's
+		// index order so SQLite can stop grouping as soon as the page is full.
+		group := []string{key.Column}
+		if sort := selection.options.Sort; selection.mode == PaginationModeCursor && sort != "" && sort != key.Column {
+			group = []string{sort, key.Column}
+		}
+		query = query.Reorder().GroupBy(group...)
 		projection := *selection
 		projection.fields = fields
 		page, _, err := paginateModels(ctx, query, key, &projection, nil)
@@ -186,10 +217,21 @@ func tablePage[T any](ctx *Context, query *model.Builder[T], resource *Resource[
 		}
 	}
 	page := pagination.Page{Number: selection.options.Page, Size: selection.options.PerPage}
-	results, err := query.Select(columns...).PaginateFunc(ctx, page, func(_ context.Context, bounded *db.Query) ([]Record, error) {
+	if selection.mode == PaginationModeCursor && selection.options.Sort != "" && !slices.Contains(columns, selection.options.Sort) {
+		columns = append(columns, selection.options.Sort)
+	}
+	var positions []cursorPosition
+	load := func(_ context.Context, bounded *db.Query) ([]Record, error) {
 		models, values, err := tableModels[T](ctx, bounded, columns, summaries)
 		if err != nil {
 			return nil, err
+		}
+		if selection.mode == PaginationModeCursor {
+			boundaries, err := selection.positions(models, key)
+			if err != nil {
+				return nil, err
+			}
+			positions = append(positions, boundaries...)
 		}
 		rows := make([]Record, len(models))
 		for index, record := range models {
@@ -202,9 +244,25 @@ func tablePage[T any](ctx *Context, query *model.Builder[T], resource *Resource[
 		}
 
 		return rows, loadRelated(ctx, models, rows, fields)
-	})
+	}
+	selected := query.Select(columns...)
+	if selection.mode != PaginationModeDefault {
+		rows, err := selection.loadUncounted(ctx, query, key.Column, func(bounded *model.Builder[T]) ([]Record, error) {
+			return load(ctx, bounded.Select(columns...))
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		result, err := selection.finishPage(ctx, rows, positions)
 
-	return results, selection, err
+		return result, selection, err
+	}
+	results, err := selected.PaginateFunc(ctx, page, load)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return countedPage(results, selection), selection, nil
 }
 
 type tableSummary struct {

@@ -79,7 +79,7 @@ func TestFilterConditionsRespectResourceScopesAcrossTablesAPIAndSelections(t *te
 	input := map[string]any{"from": 30}
 	options := filament.ListOptions{Filters: map[string]any{"cost": input}}
 	page, err := projects.Paginate(ctx, options)
-	if err != nil || page.Total() != 2 {
+	if err != nil || recordTotal(t, page) != 2 {
 		t.Fatalf("got %v, %v, want two projects", page, err)
 	}
 	selection, err := projects.SelectAllRecords(ctx, options)

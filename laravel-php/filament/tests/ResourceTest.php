@@ -28,6 +28,7 @@ use Filament\Schemas\Components\EmptyState;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Text;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Enums\PaginationMode;
 use Filament\Tables\Table;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\Access\Response;
@@ -40,6 +41,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Query\Grammars\SqlServerGrammar;
 use Illuminate\Foundation\Auth\User;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -240,6 +242,91 @@ it('keeps the model, attributes and query declared on a resource class', functio
         ->and(ActiveProjectResource::make(ProjectBrief::class)->getModel())->toBe(ProjectBrief::class);
 });
 
+it('seeks both ways through matching records without counting or skipping ties', function (): void {
+    $this->actingAs(new GenericUser(['id' => 1]));
+    $projects = Resource::make(Project::class)
+        ->modifyQueryUsing(static fn (Builder $query) => $query->where('organization_id', 7))
+        ->table(Table::make()->columns([TextColumn::make('name')->sortable()])->paginated([2, 5])->paginationMode(PaginationMode::Simple))
+        ->lists([
+            'recent' => RecordList::make()->paginationMode(static fn (GenericUser $user) => $user->id === 1 ? PaginationMode::Cursor : null),
+            'counted' => RecordList::make()->paginationMode(PaginationMode::Default),
+            'inherited' => RecordList::make()->paginationMode(PaginationMode::Default)->paginationMode(null),
+        ]);
+
+    $table = $projects->getTableForList('recent')->paginationMode(PaginationMode::Default);
+    expect($table->getPaginationMode())->toBe(PaginationMode::Default)
+        ->and($table->paginationMode(null)->getPaginationMode())->toBe(PaginationMode::Cursor);
+
+    DB::enableQueryLog();
+    $simple = $projects->paginate(page: 3);
+    expect($simple->pluck('key')->all())->toBe([6, 8])
+        ->and($simple->hasMorePages())->toBeFalse()
+        ->and(DB::getQueryLog())->toHaveCount(1);
+
+    DB::flushQueryLog();
+    $read = static fn (?string $cursor = null) => $projects->paginate(list: 'recent', sort: 'name', direction: 'desc', cursor: $cursor);
+    $first = $read();
+    $cursor = $first->nextCursor()->encode();
+    $second = $read($cursor);
+    $previous = $read($second->previousCursor()->encode());
+    expect($first->pluck('key')->all())->toBe([8, 5])
+        ->and($second->pluck('key')->all())->toBe([1, 4])
+        ->and($previous->pluck('key')->all())->toBe([8, 5])
+        ->and($previous->previousCursor())->toBeNull()
+        ->and(count(DB::getQueryLog()))->toBeLessThanOrEqual(5)
+        ->and(implode(' ', array_column(DB::getQueryLog(), 'query')))->not->toContain('offset', 'count(')
+        ->and(static fn () => $read($cursor . 'x'))->toThrow(InvalidSelection::class)
+        ->and(static fn () => $projects->paginate(list: 'recent', sort: 'name', cursor: $cursor))->toThrow(InvalidSelection::class)
+        ->and(static fn () => $projects->paginate(cursor: $cursor))->toThrow(InvalidSelection::class);
+
+    $this->actingAs(new GenericUser(['id' => 2]));
+    expect($projects->paginate(list: 'counted')->total())->toBe(6)
+        ->and($projects->paginate(list: 'inherited'))->toBeInstanceOf(Paginator::class)
+        ->and($read())->toBeInstanceOf(Paginator::class);
+});
+
+it('seeks by the raw binary key when an accessor changes the displayed key', function (string $type): void {
+    DB::statement("create table documents (id {$type} primary key, rank blob)");
+    DB::statement("insert into documents values (cast(x'ff41' as {$type}), x'03'), (cast(x'ff42' as {$type}), x'02'), (cast(x'ff43' as {$type}), x'02')");
+    $model = new class extends Project
+    {
+        protected $table = 'documents';
+
+        protected $keyType = 'string';
+
+        public $incrementing = false;
+
+        public function getIdAttribute(string $value): string
+        {
+            return bin2hex($value);
+        }
+    };
+    $documents = Resource::make($model::class)->slug('documents')
+        ->attributes([Attribute::make('rank')->sortable()])
+        ->list(RecordList::make()->paginated([2])->paginationMode(PaginationMode::Cursor));
+    $first = $documents->paginate();
+    $second = $documents->paginate(cursor: $first->nextCursor()->encode());
+    $sorted = $documents->paginate(sort: 'rank');
+
+    expect($second->pluck('key')->all())->toBe(['ff43'])
+        ->and($documents->paginate(sort: 'rank', cursor: $sorted->nextCursor()->encode())->pluck('key')->all())->toBe(['ff41']);
+})->with(['text', 'blob']);
+
+it('keeps nulls in database order when a cursor splits a group of ties', function (): void {
+    DB::table('projects')->whereIn('id', [1, 3, 4])->update(['name' => null]);
+    $projects = Resource::make(Project::class)->attributes([Attribute::make('name')->sortable()])
+        ->list(RecordList::make()->paginated([2])->paginationMode(PaginationMode::Cursor));
+    $read = static fn (?string $cursor = null) => $projects->paginate(sort: 'name', cursor: $cursor);
+    $first = $read();
+    $second = $read($first->nextCursor()->encode());
+    $third = $read($second->nextCursor()->encode());
+    expect($first->pluck('key')->all())->toBe([1, 3])
+        ->and($second->pluck('key')->all())->toBe([4, 2])
+        ->and($third->pluck('key')->all())->toBe([6, 5])
+        ->and($read($third->previousCursor()->encode())->pluck('key')->all())->toBe([4, 2])
+        ->and($read($second->previousCursor()->encode())->pluck('key')->all())->toBe([1, 3]);
+});
+
 it('supplies table bindings and defaults to the list once without evaluating presentation', function (): void {
     $projects = new class(Project::class) extends Resource
     {
@@ -420,6 +507,11 @@ it('filters, sorts and pages a standalone `query()` without mutating the builder
 
     foreach (json_decode(file_get_contents(__DIR__ . '/../../../conformance/query-table.json'), flags: JSON_THROW_ON_ERROR) as $fixture) {
         $case = (array) $fixture;
+        $table->paginationMode(match ($fixture->mode ?? null) {
+            'simple' => PaginationMode::Simple,
+            'cursor' => PaginationMode::Cursor,
+            default => PaginationMode::Default,
+        });
         $response = $this->postJson('/admin/overview', ['component' => 'table', 'method' => 'getRecords', 'arguments' => $fixture->arguments]);
         $response->assertStatus($case['status'] ?? 200);
 
@@ -428,7 +520,17 @@ it('filters, sorts and pages a standalone `query()` without mutating the builder
         }
 
         if (isset($case['keys'])) {
-            $response->assertJsonPath('result.total', $case['total'])->assertJsonCount(2, 'result.columns');
+            $response->assertJsonCount(2, 'result.columns');
+            foreach (['total', 'hasMore', 'previousCursor', 'nextCursor'] as $field) {
+                if (array_key_exists($field, $case)) {
+                    $response->assertJsonPath("result.{$field}", $case[$field]);
+                } else {
+                    $response->assertJsonMissingPath("result.{$field}");
+                }
+            }
+            if (($fixture->mode ?? null) === 'cursor') {
+                $response->assertJsonMissingPath('result.page');
+            }
             expect($response->json('result.records.*.key'))->toBe($case['keys']);
 
             if (isset($fixture->arguments->filters->queryBuilder)) {
@@ -536,11 +638,33 @@ it('applies custom operators within each branch and restricts API rules to their
         ->and(static fn () => $read($rules))->toThrow(InvalidSelection::class);
     $rules['rules'][1] = ['constraint' => 'state', 'operator' => 'hasTasks'];
     expect($projects->paginate(filters: ['queryBuilder' => $rules])->pluck('key')->all())->toBe([4, 6]);
+    $projects->lists(['stream' => RecordList::make()->paginationMode(PaginationMode::Cursor)->paginated([1])]);
+    $stream = static fn (?string $cursor = null) => $projects->paginate(list: 'stream', filters: ['queryBuilder' => $rules], cursor: $cursor);
+    $first = $stream();
+    expect($first->pluck('key')->all())->toBe([4])
+        ->and($stream($first->nextCursor()->encode())->pluck('key')->all())->toBe([6]);
     array_pop($rules['rules']);
     expect($read($rules)->pluck('key')->all())->toBe([6]);
     expect(static fn () => $read(['boolean' => 'or', 'rules' => (object) $rules['rules']]))->toThrow(InvalidSelection::class);
     $rules['rules'][0] = ['constraint' => 'title', 'operator' => 'contains', 'settings' => ['text' => 'Ash']];
     expect(static fn () => $read($rules))->toThrow(InvalidSelection::class);
+});
+
+it('rechecks the cursor page on open and recovers when its records disappear', function (): void {
+    $projects = Resource::make(Project::class)
+        ->modifyQueryUsing(static fn (Builder $query) => $query->where('organization_id', 7))
+        ->table(Table::make()->columns([TextColumn::make('name')])->paginated([2])
+            ->paginationMode(PaginationMode::Cursor)->recordUrl(static fn (Record $record): string => '/projects/' . $record->key));
+    Panel::make('admin')->resources([$projects])->pages([Page::make('overview')->content([$projects->getTable()])])->register();
+    $read = fn (array $arguments = []) => $this->postJson('/admin/overview', ['component' => 'projects', 'method' => 'getRecords', 'arguments' => (object) $arguments]);
+    $cursor = $read()->assertOk()->assertJsonMissingPath('result.page')->json('result.nextCursor');
+    $read(['cursor' => $cursor])->assertOk()->assertJsonPath('result.records.0.key', '4')->assertJsonPath('result.cursor', $cursor);
+    $open = fn (string $key) => $this->postJson('/admin/overview', ['component' => 'projects', 'method' => 'openRecord', 'arguments' => ['cursor' => $cursor, 'key' => $key]]);
+    $open('4')->assertOk()->assertJsonPath('result', '/projects/4');
+    $open('1')->assertNotFound();
+    DB::table('projects')->where('id', '>=', 4)->delete();
+    $read(['cursor' => $cursor])->assertOk()->assertJsonPath('result.records.0.key', '1')
+        ->assertJsonMissingPath('result.cursor')->assertJsonMissingPath('result.total')->assertJsonPath('result.nextCursor', null);
 });
 
 it('embeds only the authenticated default table without requiring a page and rechecks access', function (): void {
@@ -1196,6 +1320,10 @@ it('keeps aliased selections in their original scope for lookups and lists', fun
         ->and($projects->find(2))->toBeNull()
         ->and($projects->find(3))->toBeNull()
         ->and($projects->paginate()->pluck('key')->all())->toBe([1, 4, 5, 6, 8]);
+
+    $projects->list(RecordList::make()->paginated([2])->paginationMode(PaginationMode::Cursor));
+    $cursor = $projects->paginate()->nextCursor()->encode();
+    expect($projects->paginate(cursor: $cursor)->pluck('key')->all())->toBe([5, 6]);
 });
 
 it('avoids a trailing `order by` inside SQL Server derived selections', function (): void {

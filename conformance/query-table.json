@@ -1,5 +1,8 @@
 [
     { "arguments": {}, "keys": ["6", "3"], "total": 6 },
+    { "mode": "simple", "arguments": {}, "keys": ["6", "3"], "hasMore": true },
+    { "mode": "cursor", "arguments": { "filters": { "status": "closed" } }, "keys": ["4"], "previousCursor": null, "nextCursor": null },
+    { "mode": "cursor", "arguments": { "cursor": "bad" }, "status": 422, "errorField": "arguments.cursor" },
     {
         "arguments": {
             "filters": { "status": "open" },

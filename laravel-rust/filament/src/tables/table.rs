@@ -9,7 +9,9 @@ use std::sync::Arc;
 use laravel::db::Builder;
 #[cfg(feature = "database")]
 use laravel::model::Model;
-use laravel::pagination::Paginator;
+#[cfg(feature = "database")]
+use laravel::pagination::CursorPaginator;
+use laravel::pagination::{Paginator, SimplePaginator};
 use laravel::validation::InvalidInput;
 use serde::Deserialize;
 #[cfg(feature = "database")]
@@ -17,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::column::Cell;
-use super::{Column, Direction, IntoColumns};
+use super::{Column, Direction, IntoColumns, PaginationMode};
 use crate::forms::{BoxFuture, CallbackFuture, Form};
 #[cfg(feature = "database")]
 use crate::inspection;
@@ -26,14 +28,14 @@ use crate::resources::filters::{BaseFilter, Filters, SelectFilter};
 #[cfg(feature = "database")]
 use crate::resources::{Attribute, Attributes, DisplayPlan, DisplaySource, ListSource, Paginate};
 use crate::resources::{
-    AttributeName, IntoDefaultSort, IntoItems, InvalidSelection, ListLayers, Record, RecordList,
-    ResolvedList, Rule, invalid_selection,
+    AttributeName, CursorScope, IntoDefaultSort, IntoItems, InvalidSelection, ListLayers,
+    Pagination, Record, RecordList, ResolvedList, Rule, invalid_selection,
 };
 use crate::schemas::{Component, CustomComponent, EmptyState};
 use crate::{Color, Context};
 
 /// The effective filters, ordering and page to load from a standalone source.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ListOptions {
     /// Only validated, nonempty filters.
     pub filters: Map<String, Value>,
@@ -41,31 +43,105 @@ pub struct ListOptions {
     pub sort: Option<String>,
     /// The direction for the sort and primary-key tie-breaker.
     pub direction: Direction,
+    /// The pagination mode resolved for this read.
+    pub pagination_mode: PaginationMode,
     /// The requested page, starting at one.
     pub page: u64,
+    /// The provider's original cursor, absent on the first page.
+    pub cursor: Option<String>,
     /// The number of records per page, or ten for an unpaginated table.
     pub per_page: u64,
 }
 
-/// All records or a length-aware page returned by [`Table::records`].
+impl ListOptions {
+    pub(crate) async fn resolve_cursor(
+        &mut self,
+        context: &Context,
+        source: Value,
+    ) -> laravel::Result<CursorScope> {
+        let (scope, cursor) = CursorScope::resolve(
+            context,
+            self.pagination_mode,
+            self.page,
+            self.cursor.as_deref(),
+            || {
+                json!([
+                    source,
+                    self.filters,
+                    self.sort,
+                    matches!(self.direction, Direction::Desc),
+                    self.per_page
+                ])
+            },
+        )
+        .await?;
+        self.cursor = cursor;
+        Ok(scope)
+    }
+}
+
+/// All records or one page returned by [`Table::records`].
 #[derive(Debug)]
 pub struct Records {
     pub(crate) rows: Vec<Record<String>>,
-    pub(crate) total: Option<u64>,
+    pub(crate) pagination: Option<Pagination>,
+}
+
+impl Records {
+    /// One page with a lookahead instead of a total.
+    #[must_use]
+    pub fn simple(rows: Vec<Record<String>>, has_more: bool) -> Self {
+        Self {
+            rows,
+            pagination: Some(Pagination::Simple(has_more)),
+        }
+    }
+
+    /// One page with the provider's positions for the adjacent pages.
+    #[must_use]
+    pub fn cursor(
+        rows: Vec<Record<String>>,
+        previous: Option<String>,
+        next: Option<String>,
+    ) -> Self {
+        Self {
+            rows,
+            pagination: Some(Pagination::Cursor { previous, next }),
+        }
+    }
 }
 
 impl From<Vec<Record<String>>> for Records {
     fn from(rows: Vec<Record<String>>) -> Self {
-        Self { rows, total: None }
+        Self {
+            rows,
+            pagination: None,
+        }
     }
 }
 
 impl From<Paginator<Record<String>>> for Records {
     fn from(page: Paginator<Record<String>>) -> Self {
         Self {
-            total: Some(page.total()),
+            pagination: Some(Pagination::Counted(page.total())),
             rows: page.into_items(),
         }
+    }
+}
+
+impl From<SimplePaginator<Record<String>>> for Records {
+    fn from(page: SimplePaginator<Record<String>>) -> Self {
+        let more = page.has_more_pages();
+        Self::simple(page.into_items(), more)
+    }
+}
+
+#[cfg(feature = "database")]
+impl From<CursorPaginator<Record<String>>> for Records {
+    fn from(page: CursorPaginator<Record<String>>) -> Self {
+        let previous = page.previous_cursor();
+        let next = page.next_cursor();
+        Self::cursor(page.into_items(), previous, next)
     }
 }
 
@@ -338,6 +414,20 @@ impl<A> Table<A> {
         self
     }
 
+    /// Chooses counted, simple or cursor pagination for this caller.
+    #[must_use]
+    pub fn pagination_mode(mut self, mode: impl Into<Rule<A, PaginationMode>>) -> Self {
+        self.defaults = self.defaults.pagination_mode(mode);
+        self
+    }
+
+    /// Restores the inherited mode or counted pagination.
+    #[must_use]
+    pub fn without_pagination_mode(mut self) -> Self {
+        self.defaults = self.defaults.without_pagination_mode();
+        self
+    }
+
     /// Enables pagination with the given choices.
     #[must_use]
     pub fn paginated<I: IntoIterator<Item = u64>, Kind>(
@@ -443,7 +533,10 @@ impl<A> Table<A> {
             let query = Arc::clone(&query);
             Box::pin(async move {
                 let source = query.resolve(context).await?;
-                table.load(context, source, arguments, access, None).await
+                let mode = table.layers().pagination_mode(access);
+                table
+                    .load(context, source, arguments, access, None, mode)
+                    .await
             })
         }));
         self
@@ -465,9 +558,11 @@ impl<A> Table<A> {
             let (slug, list) = (slug.clone(), list.clone());
             Box::pin(async move {
                 let resource = context.panel.resource::<M, A>(&slug)?;
-                let (query, source) = resource.list_query(access, list.as_deref()).await?;
+                resource.authorize_view_any(access).await?;
+                let mode = table.layers().pagination_mode(access);
+                let (query, source) = resource.list_query(access, list.as_deref(), mode)?;
                 table
-                    .load(context, query, arguments, access, Some(source))
+                    .load(context, query, arguments, access, Some(source), mode)
                     .await
             })
         }));
@@ -483,7 +578,7 @@ impl<A> Table<A> {
     }
 
     /// Loads records from a callback instead of a query. Return all rows as a `Vec`,
-    /// or a `Paginator` containing only the requested page and the total count.
+    /// or a page matching the configured pagination mode.
     #[must_use]
     pub fn records<Fut, R: Into<Records>>(
         mut self,
@@ -564,60 +659,11 @@ impl<A> Table<A> {
         }
     }
 
-    async fn retain_standalone_filters(
+    async fn standalone_list(
         &self,
-        list: &mut ResolvedList<A>,
         access: &A,
-        mut fields: BTreeSet<&'static str>,
-    ) -> laravel::Result<()> {
-        list.filters.retain(|filter| {
-            filter
-                .comparison()
-                .is_none_or(|filter| fields.contains(filter.attribute_name()))
-        });
-        // Comparisons authorize their own attribute case. Rules can target a column by
-        // name alone, so also check the column's case before offering it as a target.
-        if list
-            .filters
-            .iter()
-            .any(|filter| matches!(filter, BaseFilter::QueryBuilder(_)))
-        {
-            for column in &self.columns {
-                if let Some(case) = column.attribute_case()
-                    && !case
-                        .view_authorization_response(None::<&()>)
-                        .await?
-                        .allowed()
-                {
-                    fields.remove(column.cell.name.name);
-                }
-            }
-        }
-        list.retain_viewable_filters(access, |target| Ok(fields.contains(target.name)))
-            .await
-    }
-
-    async fn read(&self, context: &Context, mut arguments: Arguments) -> laravel::Result<Value>
-    where
-        A: Send + Sync + 'static,
-    {
-        let caller =
-            match self.access {
-                Some(resolve) => resolve(context).await?,
-                None => Caller::Borrowed((context as &dyn Any).downcast_ref::<A>().ok_or_else(
-                    || laravel::Error::msg("a table for another caller type comes from a resource"),
-                )?),
-            };
-        let access: &A = &caller;
-        #[cfg(feature = "database")]
-        if let Some(query) = &self.query {
-            return query(self, context, access, arguments).await;
-        }
-        let load = self
-            .records
-            .as_ref()
-            .ok_or_else(|| laravel::Error::msg("a standalone table needs records"))?;
-        let display = Display::new(self);
+        arguments: &Arguments,
+    ) -> laravel::Result<ResolvedList<A>> {
         let mut list = self.layers().resolve(
             access,
             arguments.page,
@@ -648,8 +694,56 @@ impl<A> Table<A> {
         {
             return Err(invalid_selection("sort"));
         }
-        self.retain_standalone_filters(&mut list, access, fields)
+        list.filters.retain(|filter| {
+            filter
+                .comparison()
+                .is_none_or(|filter| fields.contains(filter.attribute_name()))
+        });
+        // Comparisons authorize their own attribute case. Rules can target a column by
+        // name alone, so also check the column's case before offering it as a target.
+        if list
+            .filters
+            .iter()
+            .any(|filter| matches!(filter, BaseFilter::QueryBuilder(_)))
+        {
+            for column in &self.columns {
+                if let Some(case) = column.attribute_case()
+                    && !case
+                        .view_authorization_response(None::<&()>)
+                        .await?
+                        .allowed()
+                {
+                    fields.remove(column.cell.name.name);
+                }
+            }
+        }
+        list.retain_viewable_filters(access, |target| Ok(fields.contains(target.name)))
             .await?;
+        Ok(list)
+    }
+
+    async fn read(&self, context: &Context, mut arguments: Arguments) -> laravel::Result<Value>
+    where
+        A: Send + Sync + 'static,
+    {
+        let caller =
+            match self.access {
+                Some(resolve) => resolve(context).await?,
+                None => Caller::Borrowed((context as &dyn Any).downcast_ref::<A>().ok_or_else(
+                    || laravel::Error::msg("a table for another caller type comes from a resource"),
+                )?),
+            };
+        let access: &A = &caller;
+        #[cfg(feature = "database")]
+        if let Some(query) = &self.query {
+            return query(self, context, access, arguments).await;
+        }
+        let load = self
+            .records
+            .as_ref()
+            .ok_or_else(|| laravel::Error::msg("a standalone table needs records"))?;
+        let display = Display::new(self);
+        let mut list = self.standalone_list(access, &arguments).await?;
         let defaults = arguments.filters.is_none();
         list.resolve_filters(
             access,
@@ -669,22 +763,50 @@ impl<A> Table<A> {
         } else {
             list.direction
         };
-        let options = |page| ListOptions {
-            filters: filters.clone(),
-            page,
+        let mode = if list.sizes.is_empty() {
+            PaginationMode::Default
+        } else {
+            self.layers().pagination_mode(access)
+        };
+        let mut options = ListOptions {
+            filters,
+            pagination_mode: mode,
+            page: arguments.page,
+            cursor: arguments.cursor.clone(),
             per_page: list.size,
-            sort: sort.clone(),
+            sort,
             direction,
         };
-        let mut records = load(context.clone(), options(arguments.page)).await?;
-        if list.sizes.is_empty() != records.total.is_none() {
-            return Err(laravel::Error::msg(
-                "return a paginator for a paginated table or a vector of records otherwise",
-            ));
-        }
-        if let Some(page) = arguments.last_page(records.rows.is_empty(), records.total, list.size) {
+        let source = json!([
+            "table",
+            context.request().uri().path(),
+            context.surface_path.as_ref(),
+            context.component_key.as_deref()
+        ]);
+        let scope = options.resolve_cursor(context, source).await?;
+        let fetch = async |options| {
+            let mut records = load(context.clone(), options).await?;
+            if list.sizes.is_empty() != records.pagination.is_none() {
+                return Err(laravel::Error::msg(
+                    "return a paginator for a paginated table or a vector of records otherwise",
+                ));
+            }
+            if let Some(pagination) = &mut records.pagination {
+                pagination.custom(mode, &scope)?;
+            }
+            Ok(records)
+        };
+        let mut records = fetch(options.clone()).await?;
+        if let Some(page) = arguments.last_page(
+            records.rows.is_empty(),
+            records.pagination.as_ref().and_then(Pagination::total),
+            list.size,
+        ) {
             arguments.page = page;
-            records = load(context.clone(), options(page)).await?;
+            arguments.cursor = None;
+            options.page = page;
+            options.cursor = None;
+            records = fetch(options).await?;
         }
         let index = arguments.selected(&records.rows)?;
         if let Some(index) = index {
@@ -703,6 +825,7 @@ impl<A> Table<A> {
         mut arguments: Arguments,
         access: &A,
         resource: Option<DisplaySource<'_, M, A>>,
+        mode: PaginationMode,
     ) -> laravel::Result<Value>
     where
         A: Sync + 'static,
@@ -718,12 +841,16 @@ impl<A> Table<A> {
         )
         .await?;
         let defaults = arguments.filters.is_none();
-        let paginate = |page| -> laravel::Result<_> {
+        let paginate = |page, cursor: Option<&str>| -> laravel::Result<_> {
             let mut query =
                 Paginate::new(ListSource::Query(self, Box::new(source.clone())), access)
                     .with_context(context, defaults)
+                    .with_mode(mode)
                     .page(page)
                     .direction(arguments.direction()?);
+            if let Some(cursor) = cursor {
+                query = query.cursor(cursor);
+            }
             if let Some(size) = arguments.per_page {
                 query = query.per_page(size);
             }
@@ -736,18 +863,18 @@ impl<A> Table<A> {
             Ok(query)
         };
 
-        let (mut page, mut list) = paginate(arguments.page)?.read(Some(&plan)).await?;
-        if let Some(last) =
-            arguments.last_page(page.items().is_empty(), Some(page.total()), list.size)
-        {
-            (page, list) = paginate(last)?.read(Some(&plan)).await?;
+        let (mut page, mut list) = paginate(arguments.page, arguments.cursor.as_deref())?
+            .read(Some(&plan))
+            .await?;
+        if let Some(last) = arguments.last_page(page.items().is_empty(), page.total(), list.size) {
+            (page, list) = paginate(last, None)?.read(Some(&plan)).await?;
             arguments.page = last;
+            arguments.cursor = None;
         }
         display.inputs = plan.inputs;
         let index = arguments.selected(page.items())?;
-        let total = page.total();
         let mut rows: Vec<_> = page
-            .into_items()
+            .records
             .into_iter()
             .map(|record| Record {
                 key: record.key.to_string(),
@@ -760,7 +887,7 @@ impl<A> Table<A> {
         }
         let records = Records {
             rows,
-            total: Some(total),
+            pagination: Some(page.pagination),
         };
         display
             .render(context, access, arguments, list, records)
@@ -871,6 +998,7 @@ struct Arguments {
     sort: Option<String>,
     direction: String,
     page: u64,
+    cursor: Option<String>,
     per_page: Option<u64>,
     key: Option<String>,
 }
@@ -878,8 +1006,8 @@ struct Arguments {
 impl Arguments {
     /// The last remaining page when a list read past its end, as after rows were removed.
     fn last_page(&self, empty: bool, total: Option<u64>, size: u64) -> Option<u64> {
-        let last = total?.div_ceil(size).max(1);
-        (self.key.is_none() && empty && self.page > last).then_some(last)
+        let last = total.unwrap_or_default().div_ceil(size).max(1);
+        (self.key.is_none() && empty && (self.page > last || self.cursor.is_some())).then_some(last)
     }
 
     fn direction(&self) -> laravel::Result<Direction> {
@@ -918,6 +1046,7 @@ impl Default for Arguments {
             sort: None,
             direction: "asc".to_owned(),
             page: 1,
+            cursor: None,
             per_page: None,
             key: None,
         }
@@ -977,7 +1106,9 @@ impl<'a> Display<'a> {
             columns.push(json!({"name": name, "label": cell.label(context).await?, "sortable": list.sortable.contains(name)}));
             visible.push(cell);
         }
-        let total = records.total.unwrap_or(records.rows.len() as u64);
+        let pagination = records
+            .pagination
+            .unwrap_or(Pagination::Counted(records.rows.len() as u64));
         let mut rows = Vec::with_capacity(records.rows.len());
         for record in records.rows {
             let mut cells = Vec::with_capacity(visible.len());
@@ -1035,9 +1166,13 @@ impl<'a> Display<'a> {
             "columns": columns, "records": rows, "filters": controls,
             "appliedFilters": list.applied,
             "sort": arguments.sort, "direction": arguments.direction,
-            "page": arguments.page, "perPage": list.size, "paginationPageOptions": list.sizes.as_ref(),
-            "total": total, "hasRecordUrl": !matches!(self.url, RecordUrl::Disabled),
+            "paginationPageOptions": list.sizes.as_ref(),
+            "hasRecordUrl": !matches!(self.url, RecordUrl::Disabled),
         });
+        pagination.append_to(&mut result, arguments.page, list.size);
+        if let Some(cursor) = arguments.cursor {
+            result["cursor"] = Value::String(cursor);
+        }
         if !list.forms.is_empty() {
             result["filterForms"] = Value::Object(list.forms);
         }

@@ -21,7 +21,7 @@ use filament::resources::filters::{Filter, QueryBuilder};
 use filament::resources::pages::ListRecords;
 use filament::resources::{Attribute, Record, RecordList, Resource};
 use filament::schemas::{Method, Section, Text, Timeline};
-use filament::tables::{Table, TextColumn};
+use filament::tables::{PaginationMode, Table, TextColumn};
 use filament::{Context, HasTenants, History, Page, Panel, Realtime, Schema, Subject, Upload};
 use laravel::auth::Access;
 use laravel::config::broadcasting::Reverb;
@@ -2445,6 +2445,49 @@ async fn serves_data_requests_under_the_tenant_route_without_a_page_continuation
 }
 
 #[laravel::test]
+async fn pagination_modes_reject_another_tenants_cursor_on_api_and_data_routes() {
+    let projects = Resource::<_, User>::new(Project::query)
+        .attributes([Attribute::new(Project::sponsor_id)])
+        .list(
+            RecordList::new()
+                .paginated([1])
+                .pagination_mode(PaginationMode::Cursor),
+        )
+        .data_source(true)
+        .api(true);
+    let app = app([panel().resources([projects])]);
+    app.scope(seed_projects).await.unwrap();
+    let get = async |path: &str| app.get(path).acting_as(&member()).await;
+    let first = get("/api/app/north/projects").await.assert_ok().json();
+    let cursor = first["meta"]["nextCursor"].as_str().unwrap();
+    get(&format!("/api/app/north/projects?page[cursor]={cursor}"))
+        .await
+        .assert_ok()
+        .assert_json_path("data.0.id", "13");
+    get(&format!("/api/app/south/projects?page[cursor]={cursor}"))
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "page[cursor]");
+
+    let post = async |tenant: &str, body: Value| {
+        app.post(format!("/app/{tenant}/_data/projects"))
+            .acting_as(&member())
+            .json(body)
+            .await
+    };
+    let first = post("north", json!({})).await.assert_ok().json();
+    let read = json!({"cursor": first["nextCursor"].as_str().unwrap()});
+    post("north", read.clone())
+        .await
+        .assert_ok()
+        .assert_json_path("records.0.key", "13");
+    post("south", read)
+        .await
+        .assert_status(422)
+        .assert_json_path("parameter", "cursor");
+}
+
+#[laravel::test]
 async fn serves_the_resource_api_and_its_open_api_document_under_the_tenant_route() {
     let app = app([panel().open_api(true).resources([
         Resource::<_, User>::new(Project::query)
@@ -2681,7 +2724,7 @@ async fn removing_tenancy_keeps_authentication_and_restores_unscoped_resources()
         .equals("page.methodsUrl", "/staff/dashboard");
     app.scope(async || {
         let projects = registered.resource::<Project, User>("projects")?;
-        assert_eq!(projects.paginate(&member()).await?.total(), 0);
+        assert_eq!(projects.paginate(&member()).await?.total(), Some(0));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -3296,7 +3339,12 @@ async fn resource_overrides_do_not_change_ownership_for_a_standalone_form() {
                 async move {
                     let user = context.request().user::<User>().await?.or_abort(401)?;
                     let projects = panel.resource::<Project, User>(slug)?;
-                    Ok(projects.paginate(&user).await?.total().to_string())
+                    Ok(projects
+                        .paginate(&user)
+                        .await?
+                        .total()
+                        .expect("counted list")
+                        .to_string())
                 }
             })
         };

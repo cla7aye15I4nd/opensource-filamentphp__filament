@@ -154,13 +154,47 @@ Use [filters](filters) to display a checkbox or custom form with `NewFilter()`, 
 
 Users can open **Filters** and choose **Apply filters** to update the table. They can remove an applied filter from the toolbar or choose **Reset** to return to the default filters.
 
-When the table or its surrounding layout refreshes, Filament keeps the current page, page size, sort, applied filters and unfinished filter edits. If the current page disappears, Filament loads the last remaining page, or page 1 if the list is empty. If the server rejects the table settings, Filament restores the initial settings.
+When the table or its surrounding layout refreshes, Filament keeps the current position, page size, sort, applied filters and unfinished filter edits. If the current page disappears, counted pagination loads the last remaining page; simple and cursor pagination return to the first page without counting. If the server rejects the table settings, Filament restores the initial settings.
 
 If you embed `filters.TextFilter` or `filters.SelectFilter`, override `ResolveValue()` to validate or convert the caller's value. Whenever a default or named list amends inherited filters, implement `Clone() filament.ListFilter` on your custom filter to return a copy of the same concrete type, not the embedded filter.
 
 Pass `ctx` through to `SelectFilter.ResolveValue()` to reuse the choices displayed by the select. Opening a record loads choices only for selected filters.
 
 `Sortable(true)` makes the column sortable in the table. When you declare resource attributes, their `Sortable()` settings decide sorting for `Paginate()` and the API. `Sortable(false)` on the column hides sorting in the table.
+
+### Using simple pagination
+
+By default, Filament counts the matching records and displays numbered pages. Use `filament.PaginationModeSimple` to skip the count and show **Previous** and **Next** instead:
+
+```go
+import (
+	"github.com/filamentphp/filament-laravel-go"
+	"github.com/filamentphp/filament-laravel-go/tables"
+)
+
+tables.NewTable().
+	Columns(tables.NewTextColumn("name")).
+	PaginationMode(filament.PaginationModeSimple)
+```
+
+### Using cursor pagination
+
+Simple pagination still skips the records on earlier pages. To start at the last record you saw, use `filament.PaginationModeCursor` and index the sort column and primary key together:
+
+```go
+import (
+	"github.com/filamentphp/filament-laravel-go"
+	"github.com/filamentphp/filament-laravel-go/tables"
+)
+
+tables.NewTable().
+	Columns(tables.NewTextColumn("name")).
+	PaginationMode(filament.PaginationModeCursor)
+```
+
+<DynamicSetting language="go" methods="PaginationMode()" expressions="none" />
+
+Pass `filament.PaginationModeDefault` to `PaginationMode()` to count records or use `WithoutPaginationMode()` to clear the current setting and restore the [inherited mode](../resources/overview#choosing-a-pagination-mode).
 
 ## Refreshing live lists
 
@@ -445,6 +479,10 @@ tables.NewTable().
 ```
 
 Apply the filters and ordering in `options` before returning records. If you set `Paginated()` or `PaginationPageOptions()`, apply `options.Page` and `options.PerPage` too and return `(*pagination.Paginator[filament.Record], error)` from `go.laravel.com/pagination` with the total before pagination.
+
+For simple pagination, return `*pagination.SimplePaginator[filament.Record]`. For cursor pagination, parse `options.Cursor` with `pagination.ParseCursor()` when nonempty and return `*pagination.CursorPaginator[filament.Record]`. The paginator must match the configured mode; Filament validates and protects the browser's cursor before calling `Records()`.
+
+If the mode varies, use `filament.RecordPaginator` as the return type and choose the Laravel paginator based on `options.PaginationMode`.
 
 Use `WithoutRecords()` to remove the callback before switching to `Query()`.
 

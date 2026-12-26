@@ -222,7 +222,9 @@ func TestTenantResourcesScopeReadsBeforeCountingAndOpeningRecords(t *testing.T) 
 				keys = append(keys, item.Key)
 			}
 
-			return fmt.Sprintf("%d: %v", page.Total(), keys), nil
+			total, _ := page.Total()
+
+			return fmt.Sprintf("%d: %v", total, keys), nil
 		})
 	}
 	panel := filament.NewPanel("app").CanAccessPanel[tenantMember](true).
@@ -976,7 +978,9 @@ func tenantRecordCount(resource filament.ResourceReader) filament.Component {
 			return "", err
 		}
 
-		return fmt.Sprint(page.Total()), nil
+		total, _ := page.Total()
+
+		return fmt.Sprint(total), nil
 	})
 }
 

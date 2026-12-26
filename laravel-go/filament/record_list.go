@@ -24,6 +24,9 @@ type ListOptions struct {
 	Direction string
 	Page      int
 	PerPage   int
+	Cursor    string
+	// PaginationMode tells Records which paginator to return. The list sets it, never the caller.
+	PaginationMode PaginationMode
 }
 
 // RecordList defines a paginated list within the resource's scope.
@@ -40,6 +43,7 @@ type RecordList struct {
 	direction        func(context.Context) (db.Direction, error)
 	sizes            func(context.Context) ([]int, error)
 	defaultSize      func(context.Context) (int, error)
+	paginationMode   func(context.Context) (PaginationMode, error)
 }
 
 type listCondition struct {
@@ -185,6 +189,20 @@ func (r *RecordList) WithoutDefaultPaginationPageOption() *RecordList {
 	return r
 }
 
+// PaginationMode selects counted, simple or cursor pagination for each read.
+func (r *RecordList) PaginationMode[V PaginationMode | func(context.Context) (PaginationMode, error)](mode V) *RecordList {
+	r.paginationMode = resourceSetting[PaginationMode](mode)
+
+	return r
+}
+
+// WithoutPaginationMode restores the inherited mode, otherwise counted pagination.
+func (r *RecordList) WithoutPaginationMode() *RecordList {
+	r.paginationMode = nil
+
+	return r
+}
+
 func (r RecordList) withDefaults(defaults *RecordList) *RecordList {
 	r.conditions = slices.Concat(defaults.conditions, r.conditions)
 	r.modifiers = slices.Concat(defaults.modifiers, r.modifiers)
@@ -202,6 +220,9 @@ func (r RecordList) withDefaults(defaults *RecordList) *RecordList {
 	}
 	if r.defaultSize == nil {
 		r.defaultSize = defaults.defaultSize
+	}
+	if r.paginationMode == nil {
+		r.paginationMode = defaults.paginationMode
 	}
 	if r.filters == nil {
 		if r.amend == nil {
@@ -377,6 +398,7 @@ type listRead struct {
 	controls      bool
 	describe      bool
 	fromAPI       bool
+	optionRead    bool
 	activeFilters map[string]listCondition
 	// denied names the attributes the caller may not view without a record.
 	denied map[string]bool
@@ -402,11 +424,19 @@ type resolvedList struct {
 	filterForms    map[string][]wireNode
 	indicators     []map[string]any
 	sortable       map[string]bool
+	mode           PaginationMode
+	source         any
+	searchTerm     *string
+	position       cursorPosition
+	cursorScope    string
+	previousCursor *string
+	nextCursor     *string
+	hasMore        bool
 }
 
 func (r *RecordList) resolve(ctx context.Context, request ListOptions, fields map[string]resourceField, read listRead) (*resolvedList, error) {
-	selection := &resolvedList{definition: r, fields: fields, options: request, sortable: map[string]bool{}}
-	if err := r.resolvePage(ctx, selection); err != nil {
+	selection := &resolvedList{definition: r, fields: fields, options: request, sortable: map[string]bool{}, searchTerm: read.searchTerm}
+	if err := r.resolvePage(ctx, selection, read.optionRead); err != nil {
 		return nil, err
 	}
 	if err := r.resolveOrder(ctx, selection, read); err != nil {
@@ -419,9 +449,23 @@ func (r *RecordList) resolve(ctx context.Context, request ListOptions, fields ma
 	return selection, nil
 }
 
-func (r *RecordList) resolvePage(ctx context.Context, selection *resolvedList) error {
+func (r *RecordList) resolvePage(ctx context.Context, selection *resolvedList, optionRead bool) error {
 	sizes := []int{5, 10, 25, 50}
 	var err error
+	if optionRead {
+		selection.mode = PaginationModeSimple
+	} else if r.paginationMode != nil {
+		selection.mode, err = r.paginationMode(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if selection.mode != PaginationModeDefault && selection.mode != PaginationModeSimple && selection.mode != PaginationModeCursor {
+		return errors.New("filament: invalid pagination mode")
+	}
+	if selection.mode != PaginationModeCursor && selection.options.Cursor != "" {
+		return InvalidSelection("cursor")
+	}
 	if r.sizes != nil {
 		sizes, err = r.sizes(ctx)
 		if err != nil {
@@ -452,6 +496,9 @@ func (r *RecordList) resolvePage(ctx context.Context, selection *resolvedList) e
 		return InvalidSelection("perPage")
 	}
 	if options.Page < 1 || options.Page > math.MaxUint32 || options.Page > math.MaxInt/options.PerPage {
+		return InvalidSelection("page")
+	}
+	if selection.mode == PaginationModeCursor && options.Page != 1 {
 		return InvalidSelection("page")
 	}
 
@@ -712,7 +759,7 @@ func (r *RecordList) canSort(ctx context.Context, attribute *Attribute) (bool, e
 }
 
 // List modifiers are applied by the resource's tenant-aware query.
-func (s *resolvedList) filteredQuery[T any](ctx context.Context, query *model.Builder[T], key string) (*model.Builder[T], error) {
+func (s *resolvedList) filteredQuery[T any](ctx context.Context, query *model.Builder[T], key string, mode PaginationMode) (*model.Builder[T], error) {
 	query, err := applyListConditions(ctx, query, s.definition.conditions)
 	if err != nil {
 		return nil, err
@@ -742,7 +789,7 @@ func (s *resolvedList) filteredQuery[T any](ctx context.Context, query *model.Bu
 		keys := source.Reorder().Select(key)
 		for _, active := range builders {
 			keys = keys.Scope(func(group *db.Query) *db.Query {
-				group, err = active.builder.applyGroup(ctx, group, source, key, active.data)
+				group, err = active.builder.applyGroup(ctx, group, source, key, active.data, mode)
 				return group
 			})
 			if err != nil {
@@ -750,7 +797,7 @@ func (s *resolvedList) filteredQuery[T any](ctx context.Context, query *model.Bu
 			}
 		}
 		query = query.Scope(func(outer *model.Builder[T]) *model.Builder[T] {
-			return outer.WhereIn(key, keys)
+			return restrictQuery(outer, keys, key, mode)
 		})
 	}
 	if len(s.conditions) > 0 {
@@ -768,13 +815,18 @@ func (s *resolvedList) filteredQuery[T any](ctx context.Context, query *model.Bu
 }
 
 func (s *resolvedList) pageQuery[T any](ctx context.Context, query *model.Builder[T], key string) (*model.Builder[T], error) {
-	query, err := s.filteredQuery(ctx, query, key)
+	query, err := s.filteredQuery(ctx, query, key, s.mode)
 	if err != nil {
 		return nil, err
 	}
+	if s.mode == PaginationModeCursor {
+		if err := s.resolveCursor(ctx, []any{s.source, reflect.TypeFor[T]().String()}); err != nil {
+			return nil, err
+		}
+	}
 	options := s.options
 	direction := db.Asc
-	if options.Direction == "desc" {
+	if (options.Direction == "desc") != s.position.Before {
 		direction = db.Desc
 	}
 	if options.Sort != "" {

@@ -158,7 +158,7 @@ func (r *Resource[T]) openAPIOperation(ctx context.Context, api API, endpoint ap
 
 	return map[string]any{
 		"parameters": parameters,
-		"responses":  openAPIResponses(r.slug, properties, selection != nil),
+		"responses":  openAPIResponses(r.slug, properties, selection),
 	}, nil
 }
 
@@ -472,7 +472,11 @@ func openAPIParameters(ctx context.Context, path, slug string, names, sorts []st
 		}
 	}
 	maximum := min(math.MaxUint32, math.MaxInt/smallest)
-	query("page[number]", map[string]any{"type": "integer", "minimum": 1, "maximum": maximum, "default": 1})
+	if selection.mode == PaginationModeCursor {
+		query("page[cursor]", map[string]any{"type": "string", "minLength": 1})
+	} else {
+		query("page[number]", map[string]any{"type": "integer", "minimum": 1, "maximum": maximum, "default": 1})
+	}
 	if len(sizes) > 0 {
 		schema := map[string]any{"type": "integer", "enum": sizes}
 		if slices.Contains(sizes, selection.options.PerPage) {
@@ -484,7 +488,7 @@ func openAPIParameters(ctx context.Context, path, slug string, names, sorts []st
 	return parameters, nil
 }
 
-func openAPIResponses(slug string, properties map[string]any, list bool) map[string]any {
+func openAPIResponses(slug string, properties map[string]any, selection *resolvedList) map[string]any {
 	record := map[string]any{
 		"type": "object", "required": []string{"type", "id", "attributes"},
 		"properties": map[string]any{
@@ -495,16 +499,29 @@ func openAPIResponses(slug string, properties map[string]any, list bool) map[str
 	}
 	body := map[string]any{"data": record}
 	required := []string{"data"}
-	if list {
+	if selection != nil {
 		required = append(required, "meta")
 		body["data"] = map[string]any{"type": "array", "items": record}
+		paginationProperties := map[string]any{"perPage": map[string]any{"type": "integer", "minimum": 1}}
+		paginationRequired := []string{"perPage"}
+		if selection.mode == PaginationModeCursor {
+			for _, name := range []string{"previousCursor", "nextCursor"} {
+				paginationProperties[name] = map[string]any{"type": []string{"string", "null"}}
+				paginationRequired = append(paginationRequired, name)
+			}
+		} else {
+			paginationProperties["page"] = map[string]any{"type": "integer", "minimum": 1}
+			paginationRequired = append(paginationRequired, "page")
+			if selection.mode == PaginationModeSimple {
+				paginationProperties["hasMore"] = map[string]any{"type": "boolean"}
+				paginationRequired = append(paginationRequired, "hasMore")
+			} else {
+				paginationProperties["total"] = map[string]any{"type": "integer", "minimum": 0}
+				paginationRequired = append(paginationRequired, "total")
+			}
+		}
 		body["meta"] = map[string]any{
-			"type": "object", "required": []string{"page", "perPage", "total"},
-			"properties": map[string]any{
-				"page":    map[string]any{"type": "integer", "minimum": 1},
-				"perPage": map[string]any{"type": "integer", "minimum": 1},
-				"total":   map[string]any{"type": "integer", "minimum": 0},
-			},
+			"type": "object", "required": paginationRequired, "properties": paginationProperties,
 		}
 	}
 	response := func(description string, schema map[string]any) map[string]any {

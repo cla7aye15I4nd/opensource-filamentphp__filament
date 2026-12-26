@@ -224,6 +224,8 @@ export interface DataListRequest {
     sort?: string
     /** Only with `sort`. */
     direction?: 'asc' | 'desc'
+    /** A previous or next cursor returned by the same list. */
+    cursor?: string
     /** @asType integer */
     page?: number
     /** @asType integer */
@@ -255,14 +257,24 @@ export interface DataRecordResponse {
     record: DataRecord
 }
 
-export interface DataListResponse {
+type Pagination =
+    | {
+          /** @asType integer */
+          page: number
+          /** @asType integer */
+          total: number
+      }
+    | {
+          /** @asType integer */
+          page: number
+          hasMore: boolean
+      }
+    | { previousCursor: string | null; nextCursor: string | null }
+
+export type DataListResponse = Pagination & {
     records: DataRecord[]
     /** @asType integer */
-    page: number
-    /** @asType integer */
     perPage: number
-    /** @asType integer */
-    total: number
 }
 
 export interface DataOptionsResponse {
@@ -1070,7 +1082,7 @@ export interface TableColumn {
 }
 
 /** One page of a `table`, also returned by its `getRecords` method. */
-export interface TableProps {
+export type TableProps = Pagination & {
     extraAttributes?: ExtraAttributes
     columns: { name: string; label: string; sortable: boolean }[]
     /** Each record keeps its exact key and one cell per column, in column order. */
@@ -1089,11 +1101,11 @@ export interface TableProps {
     /** The requested column, or `null` to use the server's default order. */
     sort: string | null
     direction: 'asc' | 'desc'
-    page: number
+    /** The position used to reload the current cursor page. */
+    cursor?: string
     perPage: number
     /** An empty list disables pagination. */
     paginationPageOptions: number[]
-    total: number
     /** On an empty `getRecords` response, the slot rendered against the current form state. */
     emptyState?: SchemaComponent[]
     hasRecordUrl: boolean

@@ -4,6 +4,7 @@ namespace Filament\Http;
 
 use Filament\Panel;
 use Filament\Resources\InvalidSelection;
+use Filament\Resources\ListSelection;
 use Filament\Resources\Record;
 use Filament\Resources\Resource;
 use Illuminate\Http\JsonResponse;
@@ -44,11 +45,12 @@ class ResourceController
 
             return response()->json([
                 'data' => array_map(fn (Record $record): array => $this->record($record, $slug, $fields), $page->items()),
-                'meta' => ['page' => $page->currentPage(), 'perPage' => $page->perPage(), 'total' => $page->total()],
+                'meta' => ListSelection::pagination($page),
             ]);
         } catch (InvalidSelection $exception) {
             return $this->invalid(match ($exception->field) {
                 'page' => 'page[number]',
+                'cursor' => 'page[cursor]',
                 'perPage' => 'page[size]',
                 'searchTerm' => 'searchTerm',
                 'sort', 'direction' => 'sort',
@@ -106,7 +108,7 @@ class ResourceController
         ];
     }
 
-    /** @return array{array<string, true> | null, array{filters: array<string, string | array<string, string | list<string>>>, sort?: string, direction?: string, page?: int, perPage?: int, searchTerm?: string}} */
+    /** @return array{array<string, true> | null, array{filters: array<string, string | array<string, string | list<string>>>, sort?: string, direction?: string, page?: int, perPage?: int, searchTerm?: string, cursor?: string}} */
     private function selection(string $query, string $slug, bool $lookup): array
     {
         // PHP's parsed query has already collapsed duplicates and normalized parameter names.
@@ -182,6 +184,8 @@ class ResourceController
                 } else {
                     $options['filters'][$name] = $value;
                 }
+            } elseif ($field === 'page[cursor]') {
+                $options['cursor'] = $value;
             } elseif (in_array($field, ['page[number]', 'page[size]'], true)) {
                 $number = (int) $value;
 

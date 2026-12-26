@@ -16,7 +16,11 @@ use super::Constraint;
 use crate::forms::{Form, TextInput};
 use crate::props::{Prop, default_label};
 use crate::resources::Rule;
+#[cfg(feature = "database")]
+use crate::resources::matches_keys;
 use crate::schemas::ComponentSchema;
+#[cfg(feature = "database")]
+use crate::tables::PaginationMode;
 use crate::{Context, Schema};
 
 /// One use of an operator. Labels receive empty settings before the user enters a value.
@@ -68,8 +72,11 @@ impl<A, F: Fn(&A, &OperatorContext) -> String + Send + Sync + 'static> From<F> f
 #[cfg(feature = "database")]
 type Query<A> = Arc<dyn Fn(&A, Expr, &OperatorContext) -> Condition + Send + Sync>;
 #[cfg(feature = "database")]
-type BaseQuery<A> =
-    Arc<dyn Fn(&A, &dyn Any, &OperatorContext) -> laravel::Result<Condition> + Send + Sync>;
+type BaseQuery<A> = Arc<
+    dyn Fn(&A, &dyn Any, PaginationMode, &OperatorContext) -> laravel::Result<Condition>
+        + Send
+        + Sync,
+>;
 
 /// A comparison and its inverse, with optional settings collected by a form.
 pub struct Operator<A = Context> {
@@ -207,15 +214,12 @@ impl<A> Operator<A> {
         mut self,
         modify: impl Fn(&A, Builder<M>, &OperatorContext) -> Builder<M> + Send + Sync + 'static,
     ) -> Self {
-        self.base_query = Some(Arc::new(move |access, scope, rule| {
+        self.base_query = Some(Arc::new(move |access, scope, mode, rule| {
             let scope = scope.downcast_ref::<Builder<M>>().ok_or_else(|| {
                 laravel::Error::msg("operator query belongs to a different model")
             })?;
             let matching = modify(access, scope.clone(), rule);
-            Ok(M::META
-                .key
-                .expr()
-                .is_in(matching.unordered().select_column(M::META.key.expr())))
+            matches_keys(matching, mode, None)
         }));
         self
     }
@@ -296,11 +300,12 @@ impl<A> Operator<A> {
         &self,
         access: &A,
         scope: &Builder<M>,
+        mode: PaginationMode,
         column: Expr,
         rule: &OperatorContext,
     ) -> laravel::Result<Condition> {
         if let Some(build) = &self.base_query {
-            return build(access, scope, rule);
+            return build(access, scope, mode, rule);
         }
         if let Some(build) = &self.query {
             return Ok(build(access, column, rule));

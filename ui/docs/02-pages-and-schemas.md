@@ -334,6 +334,10 @@ export async function projectName(projects: string, key: string) {
 
 To show a select's existing value, request its label with `readData(projects, { list: 'briefed', optionLabels: [key] })` and pass the result's `optionLabels` to the select's `optionLabels` prop.
 
+For a table, set `paginationPageOptions` to the page sizes the source allows and `perPage` to one of those sizes. `dataMethods()` uses the navigation returned by the source. An empty `paginationPageOptions` array hides navigation.
+
+When calling `readData()` yourself, check for `total` on counted pages, `hasMore` on simple pages or `nextCursor` and `previousCursor` on cursor pages. Pass a non-null cursor as `cursor` instead of `page`, keeping the same list, filters, sort and page size.
+
 Use only paths your server provides. Never accept a URL from a user or model.
 
 ### Addressing components and field values

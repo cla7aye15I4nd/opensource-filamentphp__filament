@@ -353,7 +353,7 @@ func (q *QueryBuilder) summary(ctx context.Context, group map[string]any) (strin
 	return strings.Join(parts, " "+group["boolean"].(string)+" "), nil
 }
 
-func (q *QueryBuilder) applyGroup[T any](ctx context.Context, query *db.Query, source *model.Builder[T], key string, group map[string]any) (*db.Query, error) {
+func (q *QueryBuilder) applyGroup[T any](ctx context.Context, query *db.Query, source *model.Builder[T], key string, group map[string]any, mode PaginationMode) (*db.Query, error) {
 	for _, item := range group["rules"].([]any) {
 		data := item.(map[string]any)
 		join := query.WhereGroup
@@ -364,10 +364,10 @@ func (q *QueryBuilder) applyGroup[T any](ctx context.Context, query *db.Query, s
 		query = join(func(branch *db.Query) *db.Query {
 			var result *db.Query
 			if _, nested := data["rules"]; nested {
-				result, err = q.applyGroup(ctx, branch, source, key, data)
+				result, err = q.applyGroup(ctx, branch, source, key, data, mode)
 			} else {
 				rule, operator := q.validatedRule(data)
-				result, err = operator.apply(ctx, branch, source, key, rule)
+				result, err = operator.apply(ctx, branch, source, key, rule, mode)
 			}
 
 			return cmp.Or(result, branch)

@@ -9,6 +9,8 @@ use Filament\QueryBuilder\Constraints\TextConstraint;
 use Filament\QueryBuilder\Forms\Components\RuleBuilder;
 use Filament\Resources\Attribute;
 use Filament\Resources\InvalidSelection;
+use Filament\Resources\ListSelection;
+use Filament\Tables\Enums\PaginationMode;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
@@ -315,16 +317,16 @@ class QueryBuilder extends QueryFilter
         }
     }
 
-    public function apply(Builder $query, array $data = []): Builder
+    public function apply(Builder $query, array $data = [], PaginationMode $mode = PaginationMode::Default): Builder
     {
         if ($this->modifyQueryUsing !== null) {
             $key = $query->getModel()->getQualifiedKeyName();
-            $query->whereIn($key, parent::apply(clone $query, $data)->reorder()->select($key));
+            ListSelection::restrictToKeys($query, parent::apply(clone $query, $data)->toBase()->reorder()->select($key), $mode);
 
             return $query;
         }
 
-        $query->where(fn (Builder $group) => $this->applyGroup($group, $data, $query));
+        $query->where(fn (Builder $group) => $this->applyGroup($group, $data, $query, $mode));
 
         return $query;
     }
@@ -334,12 +336,12 @@ class QueryBuilder extends QueryFilter
      * @param  array<array-key, mixed>  $data
      * @param  Builder<Model>  $source
      */
-    private function applyGroup(Builder $query, array $data, Builder $source): void
+    private function applyGroup(Builder $query, array $data, Builder $source, PaginationMode $mode): void
     {
         foreach ($this->rules($data) as $rule) {
-            $query->where(function (Builder $branch) use ($rule, $source): void {
+            $query->where(function (Builder $branch) use ($rule, $source, $mode): void {
                 if (! ($rule instanceof Operator)) {
-                    $this->applyGroup($branch, $rule, $source);
+                    $this->applyGroup($branch, $rule, $source, $mode);
 
                     return;
                 }
@@ -348,7 +350,7 @@ class QueryBuilder extends QueryFilter
                 // to the source and intersect their keys inside this branch only.
                 if ($rule->requiresScopedQuery()) {
                     $key = $source->getModel()->getQualifiedKeyName();
-                    $branch->whereIn($key, $rule->applyToBaseQuery(clone $source)->reorder()->select($key));
+                    ListSelection::restrictToKeys($branch, $rule->applyToBaseQuery(clone $source)->toBase()->reorder()->select($key), $mode);
 
                     return;
                 }

@@ -51,7 +51,7 @@ const form = {
     ],
 }
 
-async function browserBuilt(context, requests) {
+async function browserBuilt(context, requests, cursorPagination = false) {
     return schemaPage(
         context,
         [
@@ -79,6 +79,20 @@ async function browserBuilt(context, requests) {
                         json: {
                             options: [{ value: '5', label: 'Oak' }],
                             hasMore: false,
+                        },
+                    })
+                }
+                if (cursorPagination) {
+                    const start = request.cursor === 'after-elm' ? 2 : 0
+                    return route.fulfill({
+                        json: {
+                            records: projects.slice(
+                                start,
+                                start + request.perPage,
+                            ),
+                            perPage: request.perPage,
+                            previousCursor: start ? 'before-oak' : null,
+                            nextCursor: start ? null : 'after-elm',
                         },
                     })
                 }
@@ -120,6 +134,43 @@ test('a table in a form built in the browser requests only its columns from its 
             page: 2,
             perPage: 2,
         },
+    ])
+})
+
+test('a browser-built table replaces its numbered placeholder with the source’s cursors', async (context) => {
+    const requests = []
+    const page = await browserBuilt(context, requests, true)
+    const next = page.getByRole('button', { name: 'Next' })
+    await next.click()
+    await expect(page.getByRole('button', { name: 'Previous' })).toBeVisible()
+    await expect(next).toHaveCount(0)
+    expect(requests[1].cursor).toBe('after-elm')
+    expect(requests[1]).not.toHaveProperty('page')
+    await page.getByRole('button', { name: 'Name', exact: true }).click()
+    await expect(next).toBeVisible()
+    expect(requests[2]).not.toHaveProperty('cursor')
+    expect(requests[2]).not.toHaveProperty('page')
+
+    // The final record disappears before the next page is read.
+    await page.route(
+        '**/_data/projects',
+        (route) =>
+            route.fulfill({
+                json: {
+                    records: [],
+                    perPage: 2,
+                    previousCursor: null,
+                    nextCursor: null,
+                },
+            }),
+        { times: 1 },
+    )
+    await next.click()
+    await expect.poll(() => requests.length).toBe(4)
+    expect(requests[3]).toEqual(requests[2])
+    await expect(page.getByRole('table').locator('tbody tr')).toHaveText([
+        'AshTrails',
+        'Elm',
     ])
 })
 

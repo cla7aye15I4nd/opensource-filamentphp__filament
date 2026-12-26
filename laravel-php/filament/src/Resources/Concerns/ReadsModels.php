@@ -10,7 +10,9 @@ use Filament\Resources\Filters\SelectFilter;
 use Filament\Resources\InvalidSelection;
 use Filament\Resources\ListSelection;
 use Filament\Resources\Record;
+use Filament\Resources\RecordCursorPaginator;
 use Filament\Resources\Resource;
+use Filament\Tables\Enums\PaginationMode;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -18,8 +20,12 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Database\Query\Grammars\PostgresGrammar;
+use Illuminate\Database\Query\Grammars\SQLiteGrammar;
 use Illuminate\Database\Query\Grammars\SqlServerGrammar;
+use Illuminate\Pagination\Cursor;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 use LogicException;
@@ -33,12 +39,12 @@ trait ReadsModels
      * @param  Builder<covariant Model>  $source
      * @return Builder<Model>
      */
-    private function modelQuery(Builder $source): Builder
+    private function modelQuery(Builder $source, PaginationMode $mode): Builder
     {
         $source = $source->applyScopes();
         // @phpstan-ignore filament.directQuery (Copy the applied scopes, including tenancy, without reapplying model scopes.)
         $query = $source->getModel()->newModelQuery()->setEagerLoads($source->getEagerLoads());
-        $this->restrictQuery($query, $source, keepSelections: true);
+        $this->restrictQuery($query, $source, $mode, keepSelections: true);
 
         return $query;
     }
@@ -47,7 +53,7 @@ trait ReadsModels
      * @param  Builder<Model>  $query
      * @param  Builder<covariant Model>  $scope
      */
-    private function restrictQuery(Builder $query, Builder $scope, bool $keepSelections = false): void
+    private function restrictQuery(Builder $query, Builder $scope, PaginationMode $mode, bool $keepSelections = false): void
     {
         $base = $scope->getQuery();
         $base->applyBeforeQueryCallbacks();
@@ -80,8 +86,18 @@ trait ReadsModels
         // Keep joined columns and aggregates in the scope where they were selected.
         $selected = $base->clone()->reorder();
 
+        // The outer query already reads the model. A plain `p.*` projection doesn't
+        // need a window over the entire aliased table before a cursor can seek.
+        if ($keepSelections && ($mode !== PaginationMode::Default) && is_string($base->from)) {
+            $source = preg_split('/\s+as\s+/i', $base->from, 2);
+
+            if ($source && ($source[0] === $query->getModel()->getTable()) && ($base->columns === [($source[1] ?? $source[0]) . '.*'])) {
+                $keepSelections = false;
+            }
+        }
+
         if ((! $differentSource) && (! $keepSelections) && ! ($base->havings && $base->columns)) {
-            $query->whereIn($key, $selected->select($key));
+            ListSelection::restrictToKeys($query, $selected->select($key), $mode);
 
             return;
         }
@@ -98,7 +114,7 @@ trait ReadsModels
         $records = $base->newQuery()->fromSub($selected, 'selected_records');
 
         if (! $keepSelections) {
-            $query->whereIn($key, $records->select('selected_records.filament_resource_key'));
+            ListSelection::restrictToKeys($query, $records->select('selected_records.filament_resource_key as ' . $query->getModel()->getKeyName()), $mode);
 
             return;
         }
@@ -127,26 +143,141 @@ trait ReadsModels
 
     /**
      * @param  Builder<Model>  $query
-     * @return LengthAwarePaginator<int, Record>
+     * @param  array<array-key, mixed>  $source
+     * @return LengthAwarePaginator<int, Record> | Paginator<int, Record> | RecordCursorPaginator
      */
-    private function paginateQuery(Builder $query, ListSelection $selection, int $page, bool $validateInput): LengthAwarePaginator
+    private function paginateQuery(Builder $query, ListSelection $selection, int $page, bool $validateInput, ?string $cursor = null, array $source = []): LengthAwarePaginator | Paginator | RecordCursorPaginator
     {
+        $model = $query->getModel();
+        $position = $selection->resolveCursor([$model::class, ...$source], $page, $cursor);
         $this->applyListFilters($query, $selection, $validateInput);
+        $direction = $position?->pointsToPreviousItems() ? ($selection->direction === 'asc' ? 'desc' : 'asc') : $selection->direction;
+        $key = $model->getQualifiedKeyName();
+        $sort = $selection->sort === null ? $key : $query->qualifyColumn($selection->sort);
 
-        if ($selection->sort !== null) {
-            $query->orderBy($query->qualifyColumn($selection->sort), $selection->direction);
+        if ($sort !== $key) {
+            $query->orderBy($sort, $direction);
         }
 
-        if ($selection->sort !== $query->getModel()->getKeyName()) {
-            $query->orderBy($query->getModel()->getQualifiedKeyName(), $selection->direction);
-        }
-
+        $query->orderBy($key, $direction);
         $aliases = $this->selectDisplayAttributes($query, $selection);
+
+        if ($selection->paginationMode === PaginationMode::Cursor) {
+            if (($sort !== $key) && ! isset($selection->attributes[$selection->sort])) {
+                $query->addSelect($sort);
+            }
+
+            // PDO returns SQLite blobs and text as strings. Remember the storage class
+            // so a binary boundary compares in the same index range on the next read.
+            $grammar = $query->getQuery()->getGrammar();
+            $blobs = [];
+
+            if ($grammar instanceof SQLiteGrammar && (($sort !== $key) || ($model->getKeyType() !== 'int') || $model->hasAnyGetMutator($model->getKeyName()))) {
+                /** @var literal-string $keyColumn Grammar-quoted model key. */
+                $keyColumn = $grammar->wrap($key);
+                /** @var literal-string $sortColumn Grammar-quoted identifier from the authorized sort. */
+                $sortColumn = $grammar->wrap($sort);
+                $query->selectRaw("typeof({$keyColumn}) = 'blob' as filament_key_blob, typeof({$sortColumn}) = 'blob' as filament_sort_blob");
+                $query->getQuery()->afterQuery(static function (Collection $rows) use (&$blobs): void {
+                    foreach ($rows->ensure(stdClass::class) as $row) {
+                        $blobs[] = [(bool) $row->filament_key_blob, (bool) $row->filament_sort_blob];
+                        unset($row->filament_key_blob, $row->filament_sort_blob);
+                    }
+                });
+            }
+
+            // Keep the database sort value out of the projected record, including for sparse reads and accessors.
+            $positions = [];
+            $items = [];
+
+            foreach ($this->cursorRanges($query, $position, $sort, $key, $direction) as $range) {
+                $range->limit($selection->perPage + 1 - count($items));
+
+                foreach ($range->get() as $record) {
+                    $item = $this->toRecord($record, $selection->attributes, $aliases);
+                    [$keyIsBlob, $sortIsBlob] = $blobs[count($items)] ?? [false, false];
+                    $positions[$item->key] = [
+                        'key' => $record->getRawOriginal($model->getKeyName()),
+                        'value' => $record->getRawOriginal($selection->sort ?? $model->getKeyName()),
+                        'keyIsBlob' => $keyIsBlob,
+                        'sortIsBlob' => $sortIsBlob,
+                    ];
+                    $items[] = $item;
+                }
+
+                if (count($items) > $selection->perPage) {
+                    break;
+                }
+            }
+
+            return app(RecordCursorPaginator::class, [
+                'items' => $items,
+                'selection' => $selection,
+                'cursor' => $selection->protectCursor($position),
+                'positions' => $positions,
+            ]);
+        }
+
+        $project = fn (Model $record): Record => $this->toRecord($record, $selection->attributes, $aliases);
+
+        if ($selection->paginationMode === PaginationMode::Simple) {
+            $results = $query->simplePaginate($selection->perPage, page: $page);
+            $results->setCollection($results->getCollection()->toBase());
+            $results->through($project);
+
+            return $results;
+        }
+
         $results = $query->paginate($selection->perPage, page: $page);
         $results->setCollection($results->getCollection()->toBase());
-        $results->through(fn (Model $record): Record => $this->toRecord($record, $selection->attributes, $aliases));
+        $results->through($project);
 
         return $results;
+    }
+
+    /**
+     * @param  Builder<Model>  $query
+     * @return iterable<Builder<Model>>
+     */
+    private function cursorRanges(Builder $query, ?Cursor $position, string $sort, string $key, string $direction): iterable
+    {
+        if ($position === null) {
+            yield $query;
+
+            return;
+        }
+
+        $operator = $direction === 'asc' ? '>' : '<';
+        [$boundary, $value] = array_map(static function (mixed $value, mixed $blob) use ($query): mixed {
+            if (! is_string($value)) {
+                return $value;
+            }
+
+            $value = base64_decode($value);
+
+            return $blob ? $query->getQuery()->newQuery()->selectRaw('cast(? as blob)', [$value]) : $value;
+        }, $position->parameters(['key', 'value']), $position->parameters(['keyIsBlob', 'sortIsBlob']));
+
+        if ($sort === $key) {
+            yield $query->where($key, $operator, $boundary);
+
+            return;
+        }
+
+        // Combining ties, later values and nulls with `OR` can scan the index from the start.
+        yield (clone $query)->where($sort, $value)->where($key, $operator, $boundary);
+
+        $nullsLast = ($query->getQuery()->getGrammar() instanceof PostgresGrammar) === ($direction === 'asc');
+
+        if ($value !== null) {
+            yield (clone $query)->where($sort, $operator, $value);
+
+            if ($nullsLast) {
+                yield $query->where($sort, null);
+            }
+        } elseif (! $nullsLast) {
+            yield $query->where($sort, '!=', null);
+        }
     }
 
     /** @param Builder<Model> $query */
@@ -175,7 +306,7 @@ trait ReadsModels
             $value = $selection->values[$name];
 
             if ($filter instanceof QueryBuilder && is_array($value)) {
-                $filter->apply($scope ?? $query, $value);
+                $filter->apply($scope ?? $query, $value, $selection->paginationMode);
 
                 continue;
             }
@@ -206,8 +337,8 @@ trait ReadsModels
         }
 
         if (isset($scope)) {
-            $filtered = $this->modelQuery($scope);
-            $this->restrictQuery($filtered, $query);
+            $filtered = $this->modelQuery($scope, $selection->paginationMode);
+            $this->restrictQuery($filtered, $query, $selection->paginationMode);
             $query->setQuery($filtered->getQuery())->setEagerLoads($filtered->getEagerLoads());
         }
     }

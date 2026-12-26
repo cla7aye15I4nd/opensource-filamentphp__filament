@@ -1,4 +1,7 @@
 #[cfg(feature = "database")]
+mod cursor;
+
+#[cfg(feature = "database")]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(feature = "database")]
@@ -11,8 +14,6 @@ use std::sync::Arc;
 use laravel::db::{self, Builder, Condition};
 #[cfg(feature = "database")]
 use laravel::model::{Field, Model};
-#[cfg(feature = "database")]
-use laravel::pagination::Paginator;
 use laravel::validation::InvalidInput;
 #[cfg(feature = "database")]
 use serde::Serialize;
@@ -23,11 +24,14 @@ use super::filters::{BaseFilter, Filters, SelectFilter};
 use super::reads::Reads;
 use super::{AttributeName, IntoAttributeNames, IntoItems, Rule, invalid_selection};
 #[cfg(feature = "database")]
-use super::{Attributes, DisplayPlan, DisplaySource, Record, Resource, SelectedField, project};
+use super::{
+    Attributes, DisplayPlan, DisplaySource, Pagination, Record, RecordPage, Resource,
+    SelectedField, matches_keys, project,
+};
 use crate::Context;
-use crate::tables::Direction;
 #[cfg(feature = "database")]
 use crate::tables::Table;
+use crate::tables::{Direction, PaginationMode};
 
 /// A field name, model column or callback returning either or `None`. `Kind` is inferred.
 pub trait IntoDefaultSort<A, Kind> {
@@ -70,6 +74,7 @@ pub struct RecordList<A> {
     filters: Option<Filters<A>>,
     sorts: Option<Vec<AttributeName>>,
     default_sort: Option<DefaultSort<A>>,
+    mode: Option<Rule<A, PaginationMode>>,
     page_sizes: Option<PageSizes<A>>,
     default_page_size: Option<Rule<A, u64>>,
 }
@@ -85,6 +90,7 @@ impl<A> RecordList<A> {
             filters: None,
             sorts: None,
             default_sort: None,
+            mode: None,
             page_sizes: None,
             default_page_size: None,
         }
@@ -156,6 +162,20 @@ impl<A> RecordList<A> {
     #[must_use]
     pub fn without_default_sort(mut self) -> Self {
         self.default_sort = Some((Rule(Box::new(|_| None), None), Direction::Asc.into()));
+        self
+    }
+
+    /// Chooses counted, simple or cursor pagination for this caller.
+    #[must_use]
+    pub fn pagination_mode(mut self, mode: impl Into<Rule<A, PaginationMode>>) -> Self {
+        self.mode = Some(mode.into());
+        self
+    }
+
+    /// Restores the inherited mode or counted pagination.
+    #[must_use]
+    pub fn without_pagination_mode(mut self) -> Self {
+        self.mode = None;
         self
     }
 
@@ -353,6 +373,12 @@ impl<A> ListLayers<'_, A> {
             .chain(self.page)
             .chain(self.explicit())
             .chain(self.table)
+    }
+
+    pub(crate) fn pagination_mode(&self, access: &A) -> PaginationMode {
+        self.all()
+            .find_map(|list| list.mode.as_ref())
+            .map_or_default(|mode| (mode.0)(access))
     }
 
     pub(crate) fn resolve(
@@ -721,9 +747,11 @@ pub struct Paginate<'a, M: Model, A> {
     sort: Option<AttributeName<String>>,
     direction: Direction,
     page: u64,
+    cursor: Option<String>,
     per_page: Option<u64>,
     reads: Option<&'a Reads<A>>,
     search_term: Option<String>,
+    mode: Option<PaginationMode>,
     context: Option<&'a Context>,
     defaults: bool,
     data: Option<DataSelection<'a, M, A>>,
@@ -739,6 +767,8 @@ pub(super) struct DataSelection<'a, M: Model, A> {
     pub keys: Option<Vec<M::Key>>,
     /// Orders by this field first and, with a search, matches it.
     pub title: Option<(&'static str, Option<String>)>,
+    /// Option and label reads always use numbered lookahead, regardless of list mode.
+    pub options: bool,
 }
 
 #[cfg(feature = "database")]
@@ -752,9 +782,11 @@ impl<'a, M: Model, A> Paginate<'a, M, A> {
             sort: None,
             direction: Direction::Asc,
             page: 1,
+            cursor: None,
             per_page: None,
             reads: None,
             search_term: None,
+            mode: None,
             context: None,
             defaults: false,
             data: None,
@@ -764,6 +796,11 @@ impl<'a, M: Model, A> Paginate<'a, M, A> {
     pub(crate) fn with_context(mut self, context: &'a Context, defaults: bool) -> Self {
         self.context = Some(context);
         self.defaults = defaults;
+        self
+    }
+
+    pub(crate) fn with_mode(mut self, mode: PaginationMode) -> Self {
+        self.mode = Some(mode);
         self
     }
 
@@ -820,6 +857,12 @@ impl<'a, M: Model, A> Paginate<'a, M, A> {
         self
     }
 
+    /// Requests a previous or next page of the same cursor-paginated list.
+    pub fn cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+
     /// Requests one of the list's permitted page sizes.
     pub fn per_page(mut self, size: u64) -> Self {
         self.per_page = Some(size);
@@ -842,6 +885,19 @@ impl<'a, M: Model, A> Paginate<'a, M, A> {
         };
         let qualified = |name: &str| db::col(format!("{}.{name}", M::META.table));
         let mut required = Vec::new();
+        if let Some(data) = &self.data {
+            if let Some(keys) = &data.keys {
+                query = query.filter(M::META.key.expr().is_in(keys.clone()));
+            }
+            if let Some((title, search)) = &data.title {
+                let field = SelectedField::<M>::new((*title).into())?.column;
+                required.push(field.field);
+                if let Some(search) = search {
+                    query = query.filter(qualified(field.name).contains(search));
+                }
+                query = query.order_by(qualified(field.name).order(Direction::Asc));
+            }
+        }
         for (name, value) in &self.filters {
             let invalid = || invalid_selection(format!("filters.{}", name.name));
             let name = name.resolve::<M>().map_err(|_| invalid())?;
@@ -872,6 +928,8 @@ impl<'a, M: Model, A> Paginate<'a, M, A> {
         };
         if let Some(name) = sort {
             let field = column(name)?;
+            list.sort = Some(field.field.into());
+            list.direction = direction;
             required.push(field.field);
             let name = field.name;
             if name != M::META.key.name() {
@@ -1067,6 +1125,7 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
         &self,
         mut query: Builder<M>,
         scope: &Builder<M>,
+        mode: PaginationMode,
         list: &ResolvedList<A>,
         attributes: &[SelectedField<M>],
         required: &mut Vec<&'static str>,
@@ -1094,7 +1153,7 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
             if let BaseFilter::QueryBuilder(builder) = filter
                 && let Some(group) = list.values.get(builder.name())
                 && let Some(condition) =
-                    builder.condition(self.access, &base, group, attributes, required)?
+                    builder.condition(self.access, &base, mode, group, attributes, required)?
             {
                 query = query.filter(condition);
             }
@@ -1121,12 +1180,7 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
                 }
             }
             for matching in matches {
-                query = query.filter(
-                    M::META
-                        .key
-                        .expr()
-                        .is_in(matching.unordered().select_column(M::META.key.expr())),
-                );
+                query = query.filter(matches_keys(matching, mode, None)?);
             }
         }
         Ok(query)
@@ -1166,49 +1220,38 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
             list.fields = Some(attributes.iter().map(|field| field.column.field).collect());
         }
 
+        let mode = self.mode.unwrap_or_else(|| {
+            if self.data.as_ref().is_some_and(|data| data.options) {
+                PaginationMode::Simple
+            } else {
+                layers.pagination_mode(self.access)
+            }
+        });
         // A table's query already contains its records' restrictions.
         let scope = match &self.source {
             ListSource::Resource(resource) => {
-                let mut scope = resource.scoped(self.access, None)?;
+                let mut scope = resource.scoped_query(self.access, None, mode)?;
                 for condition in layers.all().rev().flat_map(|list| &list.conditions) {
                     scope = scope.filter((condition.0)(self.access));
                 }
                 scope
             }
             ListSource::Query(_, query) => (**query).clone(),
-        }
-        .unordered();
+        };
         // Paginate the model's keys once even if the source joins multiple matching rows.
         // Comparing or grouping whole rows isn't portable for columns like PostgreSQL JSON.
-        let keys = scope.clone().select_column(M::META.key.expr());
         #[expect(
             clippy::disallowed_methods,
             reason = "restrict the outer query to keys from the tenant-scoped source"
         )]
-        let mut models = Builder::new(scope.on.clone(), M::META.table.into())
-            .filter(M::META.key.expr().is_in(keys));
-        if let Some(data) = &self.data {
-            if let Some(keys) = &data.keys {
-                models = models.filter(M::META.key.expr().is_in(keys.clone()));
-            }
-            if let Some((title, search)) = &data.title {
-                let column = db::col(format!(
-                    "{}.{}",
-                    M::META.table,
-                    SelectedField::<M>::new((*title).into())?.column.name
-                ));
-                if let Some(search) = search {
-                    models = models.filter(column.clone().contains(search));
-                }
-                models = models.order_by(column.order(Direction::Asc));
-            }
-        }
+        let models = Builder::new(scope.on.clone(), M::META.table.into()).filter(matches_keys(
+            scope.clone(),
+            mode,
+            None,
+        )?);
         let (query, mut required) = self.query(models, &mut list, &attributes)?;
-        let mut query = self.match_filters(query, &scope, &list, &attributes, &mut required)?;
-        // Like a sort field, a title that orders or matches records must be published.
-        if let Some((title, _)) = self.data.as_ref().and_then(|data| data.title.as_ref()) {
-            required.push(SelectedField::<M>::new((*title).into())?.column.field);
-        }
+        let mut query =
+            self.match_filters(query, &scope, mode, &list, &attributes, &mut required)?;
         if let Some(term) = &self.search_term {
             let fields = list.searchable(&attributes, self.access, context).await?;
             if fields.is_empty() {
@@ -1233,6 +1276,7 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
         };
         Ok(ListQuery {
             query,
+            mode,
             scope,
             required,
             attributes,
@@ -1243,13 +1287,25 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
     pub(crate) async fn read(
         self,
         display: Option<&DisplayPlan<'_, M>>,
-    ) -> laravel::Result<(Paginator<Record<M::Key>>, ResolvedList<A>)> {
+    ) -> laravel::Result<(RecordPage<M::Key>, ResolvedList<A>)> {
         let prepared = self.prepare(display).await?;
-        let page = prepared
-            .query
-            .paginate(prepared.list.size)
-            .page(self.page)
-            .await?;
+        let size = prepared.list.size;
+        if self.cursor.is_some() && prepared.mode != PaginationMode::Cursor {
+            return Err(invalid_selection("cursor"));
+        }
+        let (models, pagination) = match prepared.mode {
+            PaginationMode::Default => {
+                let page = prepared.query.paginate(size).page(self.page).await?;
+                let total = page.total();
+                (page.into_items(), Pagination::Counted(total))
+            }
+            PaginationMode::Simple => {
+                let page = prepared.query.simple_paginate(size).page(self.page).await?;
+                let more = page.has_more_pages();
+                (page.into_items(), Pagination::Simple(more))
+            }
+            PaginationMode::Cursor => self.cursor_page(&prepared).await?,
+        };
 
         let checked = |model: &M| -> laravel::Result<_> {
             let mut record = prepared.checked(model)?;
@@ -1261,24 +1317,29 @@ impl<M: Model + Serialize, A: Sync> Paginate<'_, M, A> {
             }
             Ok(record)
         };
-        if page.items().is_empty()
+        if models.is_empty()
             && let Some(model) = prepared.visibility_sample().await?
         {
             checked(&model)?;
         }
 
-        let mut records = Vec::with_capacity(page.items().len());
-        for model in page.items() {
+        let mut records = Vec::with_capacity(models.len());
+        for model in &models {
             let mut record = checked(model)?;
             SelectedField::hide_denied(&prepared.attributes, model, &mut record.attributes).await?;
             records.push(record);
         }
         if let Some(plan) = display {
-            plan.project_related(page.items(), &mut records, self.data.is_some())
+            plan.project_related(&models, &mut records, self.data.is_some())
                 .await?;
         }
         Ok((
-            Paginator::new(records, page.total(), prepared.list.size, self.page),
+            RecordPage {
+                records,
+                pagination,
+                size,
+                page: self.page,
+            },
             prepared.list,
         ))
     }
@@ -1319,6 +1380,7 @@ fn search_words(term: &str) -> Vec<String> {
 #[cfg(feature = "database")]
 pub(super) struct ListQuery<M: Model, A> {
     pub query: Builder<M>,
+    mode: PaginationMode,
     scope: Builder<M>,
     required: Vec<&'static str>,
     attributes: Vec<SelectedField<M>>,
@@ -1371,18 +1433,18 @@ impl<M: Model, A> Resource<M, A> {
     }
 
     /// The caller's records in a list, after checking resource access.
-    pub(crate) async fn list_query(
+    pub(crate) fn list_query(
         &self,
         access: &A,
         name: Option<&str>,
+        mode: PaginationMode,
     ) -> laravel::Result<(Builder<M>, DisplaySource<'_, M, A>)> {
-        self.authorize_view_any(access).await?;
         let (named, default) = self.list_layers(name)?;
         let only = named
             .into_iter()
             .chain(default)
             .find_map(|list| list.only.as_deref());
-        let mut query = self.scoped(access, None)?;
+        let mut query = self.scoped_query(access, None, mode)?;
         for condition in default
             .into_iter()
             .chain(named)
@@ -1402,7 +1464,7 @@ impl<M: Model, A> Resource<M, A> {
 
 #[cfg(feature = "database")]
 impl<'a, M: Model + Serialize, A: Sync> IntoFuture for Paginate<'a, M, A> {
-    type Output = laravel::Result<Paginator<Record<M::Key>>>;
+    type Output = laravel::Result<RecordPage<M::Key>>;
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {

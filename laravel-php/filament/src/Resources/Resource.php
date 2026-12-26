@@ -10,6 +10,7 @@ use Filament\Contracts\HasAttribute;
 use Filament\Panel;
 use Filament\Schema;
 use Filament\Subject\DisplaySubject;
+use Filament\Tables\Enums\PaginationMode;
 use Filament\Tables\Table;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Database\Eloquent\Builder;
@@ -17,7 +18,9 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Query\Grammars\SQLiteGrammar;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\CursorPaginator;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -624,11 +627,11 @@ class Resource
      *
      * @internal
      */
-    public function scopedQuery(?RecordList $list = null): Builder
+    public function scopedQuery(?RecordList $list = null, PaginationMode $mode = PaginationMode::Default): Builder
     {
         $source = $this->getEloquentQuery();
         $ownership = $this->prepareTenantQuery($source);
-        $query = $this->modelQuery($source);
+        $query = $this->modelQuery($source, $mode);
         $ownership?->scope($query);
 
         foreach ([...$this->queryModifiers, ...($list?->resolveQueryModifiers() ?? [])] as $modify) {
@@ -645,7 +648,7 @@ class Resource
                 throw new LogicException('Modify the supplied resource query instead of replacing it.');
             }
 
-            $this->restrictQuery($query, $scope->applyScopes());
+            $this->restrictQuery($query, $scope->applyScopes(), $mode);
         }
 
         return $query;
@@ -770,7 +773,7 @@ class Resource
 
     /**
      * @param  array<string, mixed>  $filters
-     * @return LengthAwarePaginator<int, Record>
+     * @return LengthAwarePaginator<int, Record> | Paginator<int, Record> | CursorPaginator<int, Record>
      */
     public function paginate(
         ?string $list = null,
@@ -779,15 +782,16 @@ class Resource
         string $direction = 'asc',
         int $page = 1,
         ?int $perPage = null,
-    ): LengthAwarePaginator {
+        ?string $cursor = null,
+    ): LengthAwarePaginator | Paginator | CursorPaginator {
         [$query, $selection] = $this->listQuery($list, $filters, $sort, $direction, $page, $perPage);
 
-        return $this->paginateQuery($query, $selection, $page, validateInput: false);
+        return $this->paginateQuery($query, $selection, $page, false, $cursor, ['resource', $this->getSlug(), $list]);
     }
 
     /**
      * @param  array<string, mixed>  $filters
-     * @return LengthAwarePaginator<int, Record>
+     * @return LengthAwarePaginator<int, Record> | Paginator<int, Record> | CursorPaginator<int, Record>
      *
      * @internal
      */
@@ -800,14 +804,15 @@ class Resource
         int $page = 1,
         ?int $perPage = null,
         ?string $searchTerm = null,
-    ): LengthAwarePaginator {
+        ?string $cursor = null,
+    ): LengthAwarePaginator | Paginator | CursorPaginator {
         [$query, $selection] = $this->withoutTableDefaults(fn (): array => $this->listQuery($list, $filters, $sort, $direction, $page, $perPage, $api));
 
         if ($searchTerm !== null) {
             $this->applyApiSearch($query, $selection, $searchTerm);
         }
 
-        return $this->paginateQuery($query, $selection, $page, validateInput: true);
+        return $this->paginateQuery($query, $selection, $page, true, $cursor, ['api', $this->getSlug(), $list, $searchTerm]);
     }
 
     /**
@@ -853,7 +858,7 @@ class Resource
      * @param  array<string, Attribute> | null  $attributes
      * @return array{Builder<Model>, ListSelection}
      */
-    private function listQuery(?string $list, array $filters, ?string $sort = null, string $direction = 'asc', int $page = 1, ?int $perPage = null, Api | DataSource | null $reads = null, ?array $attributes = null): array
+    private function listQuery(?string $list, array $filters, ?string $sort = null, string $direction = 'asc', int $page = 1, ?int $perPage = null, Api | DataSource | null $reads = null, ?array $attributes = null, bool $forOptions = false): array
     {
         $this->authorizeViewAny();
 
@@ -863,7 +868,9 @@ class Resource
         try {
             $resolved = $this->resolveList($list);
             $definition = $reads?->applyToList($resolved, $list) ?? $resolved;
-            $query = $this->scopedQuery($definition);
+            $mode = $forOptions ? PaginationMode::Simple : $definition->getPaginationMode();
+            $definition = (clone $definition)->paginationMode($mode);
+            $query = $this->scopedQuery($definition, $mode);
 
             if ($attributes === null) {
                 $attributes = $this->getReadableAttributes($query->getModel(), $definition->getSourceOnly());

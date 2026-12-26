@@ -128,7 +128,7 @@ interface Selection {
 }
 
 /** One page of projects, filtered, sorted and paginated as a backend would. */
-function page(selection: Selection, source = projects): TableProps {
+function page(selection: Selection, source = projects) {
     const { status, name } = selection.filters
     const matching = source.filter(
         (project) =>
@@ -163,7 +163,7 @@ function page(selection: Selection, source = projects): TableProps {
         paginationPageOptions: [5, 10, 25],
         total: matching.length,
         hasRecordUrl: false,
-    }
+    } satisfies TableProps
 }
 
 const server: Server = ({ method, arguments: selection }) =>
@@ -202,6 +202,49 @@ type Story = StoryObj<typeof meta>
 
 /** Sorting, filters and pagination request pages from the story's in-memory server. */
 export const Default: Story = {}
+
+function uncounted(
+    selection: Selection & { cursor?: string },
+    cursorMode: boolean,
+): TableProps {
+    const number = cursorMode ? Number(selection.cursor ?? 1) : selection.page
+    const {
+        total,
+        page: current,
+        ...table
+    } = page({ ...selection, page: number })
+    const hasMore = current * selection.perPage < total
+
+    return cursorMode
+        ? {
+              ...table,
+              cursor: selection.cursor,
+              previousCursor: current > 1 ? String(current - 1) : null,
+              nextCursor: hasMore ? String(current + 1) : null,
+          }
+        : { ...table, page: current, hasMore }
+}
+
+function paginationStory(cursor: boolean): Story {
+    const server: Server = ({ arguments: selection }) => ({
+        result: uncounted(selection as unknown as Selection, cursor),
+    })
+
+    return {
+        parameters: { server },
+        render: () => (
+            <SchemaStory
+                wide
+                schema={[
+                    table(uncounted({ ...firstPage, perPage: 5 }, cursor)),
+                ]}
+            />
+        ),
+    }
+}
+
+export const SimplePagination = paginationStory(false)
+export const CursorPagination = paginationStory(true)
 
 function embeddedPage(selection: Selection) {
     const result = page(selection)

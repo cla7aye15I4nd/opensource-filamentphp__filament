@@ -38,6 +38,7 @@ use Filament\Schemas\Components\Presence;
 use Filament\Schemas\Components\Text;
 use Filament\Schemas\Components\Timeline;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Enums\PaginationMode;
 use Filament\Tables\Table;
 use Filament\Upload;
 use Illuminate\Broadcasting\Broadcasters\NullBroadcaster;
@@ -213,6 +214,21 @@ it('keeps menu, switching and automatic search independent', function (): void {
     $visit()->assertJsonPath('props.panel.tenantMenu.tenants', [])->assertJsonPath('props.panel.tenantMenu.current.name', 'north');
     $panel->tenantMenu(false);
     $visit()->assertJsonMissingPath('props.panel.tenantMenu');
+});
+
+it('binds a table cursor to the current tenant even for a member of both tenants', function (): void {
+    DB::statement('create table projects (id integer primary key, organization_id integer, sponsor_id integer)');
+    DB::table('projects')->insert($this->tenancy['projects']);
+    $projects = Resource::make(Project::class)->table(Table::make()->columns([TextColumn::make('sponsor_id')])
+        ->paginated([1])->paginationMode(PaginationMode::Cursor));
+    Panel::make('app')->tenant(Organization::class, 'slug')->resources([$projects])
+        ->pages([Page::make('projects')->content([$projects->getTable()])])->register();
+
+    $north = $this->get('/app/north/projects', ['X-Inertia' => 'true'])->assertOk()->json('props.page');
+    $read = ['component' => 'projects', 'method' => 'getRecords', 'arguments' => ['cursor' => $north['schema'][0]['props']['nextCursor']]];
+    $this->postJson($north['methodsUrl'], $read)->assertOk()->assertJsonPath('result.records.0.key', '13');
+    $south = $this->get('/app/south/projects', ['X-Inertia' => 'true'])->assertOk()->json('props.page');
+    $this->postJson($south['methodsUrl'], $read)->assertUnprocessable()->assertJsonValidationErrors('arguments.cursor');
 });
 
 it('binds presence to the current tenant even for a member of both tenants', function (): void {

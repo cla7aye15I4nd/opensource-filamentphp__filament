@@ -58,7 +58,11 @@ export function TextColumn({ state }: TextColumnProps) {
 }
 
 type Filters = Record<string, FormValue>
-type Selection = Pick<TableProps, 'page' | 'perPage' | 'sort' | 'direction'> & {
+type Selection = Pick<
+    TableProps,
+    'cursor' | 'perPage' | 'sort' | 'direction'
+> & {
+    page?: number
     /** Omitted filters ask the server for the table's defaults. */
     filters?: Filters
 }
@@ -314,7 +318,99 @@ function TablePagination({
     loading: boolean
     load: (change: Partial<Selection>) => void
 }) {
-    const { page, perPage, total, paginationPageOptions, records } = table
+    const { perPage, paginationPageOptions, records } = table
+    const label = `Pagination for ${componentKey}`
+    const navigation = useRef<HTMLElement>(null)
+    const focused = useRef<HTMLElement | null>(null)
+
+    useLayoutEffect(() => {
+        // At either end of the list the button that loaded the page disappears.
+        if (focused.current && !focused.current.isConnected) {
+            focused.current = null
+            if (document.activeElement === document.body) {
+                navigation.current?.querySelector('button')?.focus()
+            }
+        }
+    }, [table])
+
+    const size = paginationPageOptions.length > 1 && (
+        <div className="fi-pagination-records-per-page-select-ctn">
+            <Select
+                label="Per page"
+                name="perPage"
+                wrapper={{ hiddenLabel: true }}
+                prefix="Per page"
+                extraInputAttributes={{ form: '' }}
+                selectablePlaceholder={false}
+                disabled={loading}
+                options={paginationPageOptions.map((size) => ({
+                    label: String(size),
+                    value: String(size),
+                }))}
+                value={String(perPage)}
+                onValueChange={(value) => load({ perPage: Number(value) })}
+            />
+        </div>
+    )
+
+    if (!('total' in table)) {
+        const previous =
+            'page' in table
+                ? table.page > 1 && { page: table.page - 1 }
+                : table.previousCursor && { cursor: table.previousCursor }
+        const next =
+            'page' in table
+                ? table.hasMore && { page: table.page + 1 }
+                : table.nextCursor && { cursor: table.nextCursor }
+
+        if (!previous && !next && !size) return null
+
+        return (
+            <nav
+                ref={navigation}
+                className="fi-pagination fi-simple"
+                aria-label={label}
+                onFocus={(event) => (focused.current = event.target)}
+                onBlur={() => (focused.current = null)}
+            >
+                {previous && (
+                    <Button
+                        color="gray"
+                        className="fi-pagination-previous-btn"
+                        disabled={loading}
+                        focusableWhenDisabled
+                        onClick={() => load(previous)}
+                    >
+                        <Icon
+                            alias="pagination.previous-button"
+                            size="sm"
+                            fallback="‹"
+                        />
+                        Previous
+                    </Button>
+                )}
+                {size}
+                {next && (
+                    <Button
+                        color="gray"
+                        className="fi-pagination-next-btn"
+                        disabled={loading}
+                        focusableWhenDisabled
+                        onClick={() => load(next)}
+                    >
+                        Next
+                        <Icon
+                            alias="pagination.next-button"
+                            size="sm"
+                            fallback="›"
+                        />
+                    </Button>
+                )}
+            </nav>
+        )
+    }
+
+    const { page, total } = table
     const offset = (page - 1) * perPage
     // Keep Previous available when records disappeared since the last request.
     const pageCount = Math.max(page, Math.ceil(total / perPage))
@@ -322,7 +418,7 @@ function TablePagination({
     return (
         <Pagination
             className="fi-pagination"
-            aria-label={`Pagination for ${componentKey}`}
+            aria-label={label}
             page={page}
             pageCount={pageCount}
             disabled={loading}
@@ -333,27 +429,7 @@ function TablePagination({
                     `Showing ${offset + 1} to ${offset + records.length} of `}
                 {total} {total === 1 ? 'result' : 'results'}
             </span>
-            {paginationPageOptions.length > 1 && (
-                <div className="fi-pagination-records-per-page-select-ctn">
-                    <Select
-                        label="Per page"
-                        name="perPage"
-                        wrapper={{ hiddenLabel: true }}
-                        prefix="Per page"
-                        extraInputAttributes={{ form: '' }}
-                        selectablePlaceholder={false}
-                        disabled={loading}
-                        options={paginationPageOptions.map((size) => ({
-                            label: String(size),
-                            value: String(size),
-                        }))}
-                        value={String(perPage)}
-                        onValueChange={(value) =>
-                            load({ perPage: Number(value) })
-                        }
-                    />
-                </div>
-            )}
+            {size}
             {pageCount > 1 && (
                 <PaginationList className="fi-pagination-items">
                     {({ items }) => (
@@ -474,7 +550,9 @@ export function Table({
             selection &&
             (Object.keys(selection.filters ?? emptyFilters).length ||
                 Object.keys(initial.appliedFilters ?? {}).length ||
-                selection.page !== initial.page ||
+                selection.page !==
+                    ('page' in initial ? initial.page : undefined) ||
+                selection.cursor !== initial.cursor ||
                 selection.perPage !== initial.perPage ||
                 selection.sort !== initial.sort ||
                 selection.direction !== initial.direction)
@@ -485,8 +563,9 @@ export function Table({
         }
     }, [componentKey, initial.records, form?.resetVersion])
 
-    const { page, perPage, sort, direction, columns, records } = table
-    const selection = { filters, sort, direction, page, perPage }
+    const { cursor, perPage, sort, direction, columns, records } = table
+    const page = 'page' in table ? table.page : undefined
+    const selection = { filters, sort, direction, page, cursor, perPage }
 
     function showInitial() {
         wanted.current = null
@@ -550,7 +629,8 @@ export function Table({
                 if (!queued.current)
                     wanted.current = {
                         ...next,
-                        page: page.page,
+                        page: 'page' in page ? page.page : undefined,
+                        cursor: page.cursor,
                         filters: applied,
                     }
                 setStale(undefined)
@@ -626,7 +706,14 @@ export function Table({
     }
 
     function load(change: Partial<Selection>) {
-        void requestRecords({ ...selection, page: 1, ...change })
+        void requestRecords({
+            filters,
+            sort,
+            direction,
+            perPage,
+            page: page === undefined ? undefined : 1,
+            ...change,
+        })
     }
 
     const headings = columns.map(({ name, label, sortable }) => {
@@ -752,7 +839,7 @@ export function Table({
                         </div>
                     )}
                 {table.paginationPageOptions.length > 0 &&
-                    (table.total > 0 || page > 1) && (
+                    (records.length > 0 || (page ?? 1) > 1 || cursor) && (
                         <TablePagination
                             componentKey={componentKey}
                             table={table}

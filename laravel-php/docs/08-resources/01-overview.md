@@ -225,6 +225,22 @@ All three methods accept callbacks that can request the current `$user` and cont
 
 In a `RecordList` subclass, override `getConfiguredDefaultPaginationPageOption()` to choose a default that named lists inherit. `getDefaultPaginationPageOption()` returns the size Filament will use for that list.
 
+## Choosing a pagination mode
+
+To skip the count on a list, use `PaginationMode::Simple` for numbered requests or `PaginationMode::Cursor` to read from a position in the sort order:
+
+```php
+use Filament\Resources\RecordList;
+use Filament\Tables\Enums\PaginationMode;
+
+RecordList::make()
+    ->paginationMode(PaginationMode::Cursor);
+```
+
+<DynamicSetting language="php" methods="paginationMode()" expressions="none" />
+
+Pass `PaginationMode::Default` to count matching records or `null` to restore the inherited mode. Named lists inherit the default list's mode. The [HTTP API](api#reading-a-list) ignores modes set only on the table.
+
 ## Defining named lists
 
 Override `getLists()` to name variations of the default list. For example, to list only projects with an `active` flag:
@@ -315,4 +331,6 @@ Pass `app('filament.panels.admin')` to `projectNames()` after [checking access](
 
 `find()` returns a `Record` containing the model's `key` and readable `attributes`, or `null` for a missing or unavailable record. Omit `only` to receive all readable attributes.
 
-`paginate()` returns a Laravel length-aware paginator of records, starting on page 1. Omit `list` to use the default list. Filament throws `InvalidArgumentException` for unavailable lists, filters, sorts and page sizes.
+By default, `paginate()` returns a Laravel length-aware paginator of records, starting on page 1. Omit `list` to use the default list. Filament throws `InvalidArgumentException` for unavailable lists, filters, sorts, page sizes and cursors.
+
+With simple pagination, use `$page->hasMorePages()` instead of `$page->total()`. With cursor pagination, pass `$page->nextCursor()?->encode()` or `$page->previousCursor()?->encode()` as `cursor:` instead of `page:`. A `null` cursor means there's no page in that direction.

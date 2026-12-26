@@ -225,7 +225,6 @@ impl ItemSelector {
 )]
 pub struct Context {
     pub(crate) panel: Arc<Settings>,
-    #[cfg(feature = "database")]
     pub(crate) component_key: Option<Arc<str>>,
     pub(crate) form_key: Option<Arc<str>>,
     pub(crate) upload_target: Option<Arc<UploadTarget>>,
@@ -327,7 +326,6 @@ impl Context {
     fn detached(request: Arc<Request>, panel: Arc<Settings>) -> Self {
         Self {
             panel,
-            #[cfg(feature = "database")]
             component_key: None,
             form_key: None,
             upload_target: None,

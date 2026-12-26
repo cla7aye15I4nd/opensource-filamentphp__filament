@@ -9,7 +9,6 @@ import type {
     DataRecordRequest,
     DataRecordResponse,
     DataRequest,
-    FormValue,
     MethodResponse,
     SchemaComponent,
     TableProps,
@@ -120,9 +119,7 @@ export function dataMethods(
 
         if (binding && node && isTable(node)) {
             const table = node.props
-            const selection = request.arguments as Partial<
-                Pick<TableProps, 'sort' | 'direction' | 'page' | 'perPage'>
-            > & { filters?: Record<string, FormValue> }
+            const selection = request.arguments as TableSelection
 
             if (request.method === 'getRecords') {
                 return {
@@ -135,7 +132,15 @@ export function dataMethods(
                 return {
                     result: {
                         ...loaded,
-                        props: await readTable(binding, table, {}, signal),
+                        props: await readTable(
+                            binding,
+                            table,
+                            {
+                                page: 'page' in table ? table.page : undefined,
+                                cursor: table.cursor,
+                            },
+                            signal,
+                        ),
                     },
                 }
             }
@@ -167,6 +172,10 @@ export function dataMethods(
 }
 
 type TableNode = Extract<BuiltInSchemaComponent, { type: 'table' }>
+type TableSelection = Pick<
+    DataListRequest,
+    'filters' | 'page' | 'cursor' | 'perPage' | 'direction'
+> & { sort?: string | null }
 
 function isTable(node: SchemaComponent): node is TableNode {
     return (
@@ -179,11 +188,7 @@ function isTable(node: SchemaComponent): node is TableNode {
 async function readTable(
     binding: DataBinding,
     table: TableProps,
-    selection: Partial<
-        Pick<TableProps, 'sort' | 'direction' | 'page' | 'perPage'>
-    > & {
-        filters?: Record<string, FormValue>
-    },
+    selection: TableSelection,
     signal?: AbortSignal,
 ): Promise<TableProps> {
     const filters: DataListRequest['filters'] = {}
@@ -201,19 +206,44 @@ async function readTable(
             attributes: table.columns.map((column) => column.name),
             filters,
             ...(sort !== null && { sort, direction }),
-            page: selection.page ?? table.page,
+            page: selection.page,
+            cursor: selection.cursor,
             perPage: selection.perPage ?? table.perPage,
         },
         signal,
     )
 
+    if (
+        !page.records.length &&
+        !('total' in page) &&
+        (selection.cursor || (selection.page ?? 1) > 1)
+    ) {
+        return readTable(
+            binding,
+            table,
+            { ...selection, page: undefined, cursor: undefined },
+            signal,
+        )
+    }
+
+    // The source's pagination replaces the placeholder's, even when their modes differ.
+    const definition = { ...table }
+    for (const key of [
+        'page',
+        'total',
+        'hasMore',
+        'previousCursor',
+        'nextCursor',
+    ]) {
+        Reflect.deleteProperty(definition, key)
+    }
+
     return {
-        ...table,
+        ...definition,
+        ...page,
         sort,
         direction: sort === null ? 'asc' : direction,
-        page: page.page,
-        perPage: page.perPage,
-        total: page.total,
+        cursor: selection.cursor,
         records: page.records.map((record) => ({
             key: record.key,
             cells: table.columns.map((column) => ({

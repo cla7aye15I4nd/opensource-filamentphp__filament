@@ -28,7 +28,7 @@ const (
 
 var (
 	dataAttributeName       = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)?$`)
-	dataInputs              = []string{"key", "list", "attributes", "filters", "sort", "direction", "page", "perPage", "options", "optionLabels"}
+	dataInputs              = []string{"key", "list", "attributes", "filters", "sort", "direction", "page", "perPage", "cursor", "options", "optionLabels"}
 	errNotFound       error = &web.Error{Status: http.StatusNotFound}
 )
 
@@ -43,6 +43,7 @@ type dataRequest struct {
 	direction    string
 	page         int
 	perPage      int
+	cursor       string
 	options      bool
 	search       *string
 	optionLabels []string
@@ -107,12 +108,12 @@ func parseDataRequest(r *web.Request) (dataRequest, error) {
 		if request.key, ok = dataKeyInput(body["key"]); !ok {
 			return request, InvalidSelection("key")
 		}
-		if name := present("list", "filters", "sort", "direction", "page", "perPage"); name != "" {
+		if name := present("list", "filters", "sort", "direction", "page", "perPage", "cursor"); name != "" {
 			return request, InvalidSelection(name)
 		}
 	}
 	if request.options || labels {
-		if name := present("attributes", "filters", "sort", "direction", "page", "perPage"); name != "" {
+		if name := present("attributes", "filters", "sort", "direction", "page", "perPage", "cursor"); name != "" {
 			return request, InvalidSelection(name)
 		}
 	}
@@ -156,6 +157,11 @@ func parseDataRequest(r *web.Request) (dataRequest, error) {
 	if input := value("perPage"); input != nil {
 		if request.perPage, err = dataPositive(input, "perPage"); err != nil {
 			return request, err
+		}
+	}
+	if input, present := body["cursor"]; present {
+		if !unmarshalData(input, &request.cursor) || request.cursor == "" {
+			return request, InvalidSelection("cursor")
 		}
 	}
 
@@ -494,9 +500,16 @@ type dataRecordResponse struct {
 
 type dataListResponse struct {
 	Records []dataRecord `json:"records"`
-	Page    int          `json:"page"`
+	Page    int          `json:"page,omitzero"`
 	PerPage int          `json:"perPage"`
-	Total   int          `json:"total"`
+	Total   *int         `json:"total,omitzero"`
+	HasMore *bool        `json:"hasMore,omitzero"`
+	*dataCursors
+}
+
+type dataCursors struct {
+	Previous *string `json:"previousCursor"`
+	Next     *string `json:"nextCursor"`
 }
 
 type dataOption struct {
@@ -527,23 +540,33 @@ func dataRow(key any, attributes map[string]any, names []string) dataRecord {
 	return dataRecord{text, values}
 }
 
-func dataPageResponse(rows []Record, names []string, options ListOptions, total int) dataListResponse {
+func dataPageResponse(rows []Record, names []string, selection *resolvedList, total int) dataListResponse {
 	records := make([]dataRecord, len(rows))
 	for index, row := range rows {
 		records[index] = dataRow(row.Key, row.Attributes, names)
 	}
 
-	return dataListResponse{records, options.Page, options.PerPage, total}
+	response := dataListResponse{Records: records, PerPage: selection.options.PerPage}
+	switch selection.mode {
+	case PaginationModeCursor:
+		response.dataCursors = &dataCursors{selection.previousCursor, selection.nextCursor}
+	case PaginationModeSimple:
+		response.Page, response.HasMore = selection.options.Page, &selection.hasMore
+	default:
+		response.Page, response.Total = selection.options.Page, &total
+	}
+
+	return response
 }
 
-func dataOptions(rows []Record, title string, options ListOptions, total int) dataOptionsResponse {
+func dataOptions(rows []Record, title string, hasMore bool) dataOptionsResponse {
 	choices := make([]dataOption, len(rows))
 	for index, row := range rows {
 		key, _ := dataKey(row.Key)
 		choices[index] = dataOption{key, dataLabel(row.Attributes, title, key)}
 	}
 
-	return dataOptionsResponse{choices, options.Page*options.PerPage < total}
+	return dataOptionsResponse{choices, hasMore}
 }
 
 func dataLabels(rows []Record, title string) dataLabelsResponse {

@@ -178,6 +178,8 @@ func dataSourceClient(t *testing.T, listener db.Listener) (*laraveltest.Client, 
 		RecordTitleAttribute("name").
 		List(filament.NewRecordList().Filters([]filament.ListFilter{statuses, cost}).DefaultSort("name").Paginated(2, 5)).
 		Lists(map[string]*filament.RecordList{
+			"simple": filament.NewRecordList().PaginationMode(filament.PaginationModeSimple),
+			"cursor": filament.NewRecordList().PaginationMode(filament.PaginationModeCursor),
 			"active": filament.NewRecordList().ModifyQueryUsing(active),
 			"assignable": filament.NewRecordList().ModifyQueryUsing(func(ctx context.Context, query *model.Builder[dataProject]) *model.Builder[dataProject] {
 				return active(ctx, query).WhereEq("status", "open")
@@ -185,7 +187,7 @@ func dataSourceClient(t *testing.T, listener db.Listener) (*laraveltest.Client, 
 			"closed": filament.NewRecordList().Where("status", "closed"),
 		}).
 		DataSource(func(source *filament.DataSource) *filament.DataSource {
-			return source.Lists("active", "assignable").Only("name", "status", "budget", "organization.name")
+			return source.Lists("active", "assignable", "simple", "cursor").Only("name", "status", "budget", "organization.name")
 		})
 	panel := filament.NewPanel("admin").Pages().Resources(
 		resource,

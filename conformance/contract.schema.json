@@ -5537,175 +5537,539 @@
             "description": "One named value, in the order the server sends it."
         },
         "TableProps": {
-            "type": "object",
-            "properties": {
-                "extraAttributes": {
-                    "$ref": "#/definitions/ExtraAttributes"
-                },
-                "columns": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": {
-                                "type": "string"
-                            },
-                            "label": {
-                                "type": "string"
-                            },
-                            "sortable": {
-                                "type": "boolean"
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "extraAttributes": {
+                            "$ref": "#/definitions/ExtraAttributes"
+                        },
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "sortable": {
+                                        "type": "boolean"
+                                    }
+                                },
+                                "required": [
+                                    "name",
+                                    "label",
+                                    "sortable"
+                                ],
+                                "additionalProperties": false
                             }
                         },
-                        "required": [
-                            "name",
-                            "label",
-                            "sortable"
-                        ],
-                        "additionalProperties": false
-                    }
-                },
-                "records": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "key": {
-                                "type": "string"
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {
+                                        "type": "string"
+                                    },
+                                    "cells": {
+                                        "type": "array",
+                                        "items": {
+                                            "$ref": "#/definitions/SchemaComponent"
+                                        }
+                                    }
+                                },
+                                "required": [
+                                    "key",
+                                    "cells"
+                                ],
+                                "additionalProperties": false
                             },
-                            "cells": {
+                            "description": "Each record keeps its exact key and one cell per column, in column order."
+                        },
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            }
+                        },
+                        "filterForms": {
+                            "type": "object",
+                            "additionalProperties": {
                                 "type": "array",
                                 "items": {
                                     "$ref": "#/definitions/SchemaComponent"
                                 }
                             }
                         },
-                        "required": [
-                            "key",
-                            "cells"
-                        ],
-                        "additionalProperties": false
-                    },
-                    "description": "Each record keeps its exact key and one cell per column, in column order."
-                },
-                "filters": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/SchemaComponent"
-                    }
-                },
-                "filterForms": {
-                    "type": "object",
-                    "additionalProperties": {
-                        "type": "array",
-                        "items": {
-                            "$ref": "#/definitions/SchemaComponent"
-                        }
-                    }
-                },
-                "filterDrafts": {
-                    "type": "object",
-                    "additionalProperties": {
-                        "$ref": "#/definitions/FormValue"
-                    }
-                },
-                "appliedFilters": {
-                    "type": "object",
-                    "additionalProperties": {
-                        "$ref": "#/definitions/FormValue"
-                    }
-                },
-                "filterIndicators": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "filter": {
-                                "type": "string"
-                            },
-                            "label": {
-                                "type": "string"
-                            },
-                            "removable": {
-                                "type": "boolean"
-                            },
-                            "removeField": {
-                                "type": [
-                                    "string",
-                                    "null"
-                                ]
-                            },
-                            "color": {
-                                "type": [
-                                    "string",
-                                    "null"
-                                ]
+                        "filterDrafts": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
                             }
                         },
-                        "required": [
-                            "filter",
-                            "label",
-                            "removable",
-                            "removeField",
-                            "color"
-                        ],
-                        "additionalProperties": false
-                    }
-                },
-                "sort": {
-                    "type": [
-                        "string",
-                        "null"
-                    ],
-                    "description": "The requested column, or `null` to use the server's default order."
-                },
-                "direction": {
-                    "type": "string",
-                    "enum": [
-                        "asc",
-                        "desc"
+                        "appliedFilters": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "filterIndicators": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filter": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "removable": {
+                                        "type": "boolean"
+                                    },
+                                    "removeField": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    },
+                                    "color": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    }
+                                },
+                                "required": [
+                                    "filter",
+                                    "label",
+                                    "removable",
+                                    "removeField",
+                                    "color"
+                                ],
+                                "additionalProperties": false
+                            }
+                        },
+                        "sort": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "description": "The requested column, or `null` to use the server's default order."
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "description": "The position used to reload the current cursor page."
+                        },
+                        "perPage": {
+                            "type": "number"
+                        },
+                        "paginationPageOptions": {
+                            "type": "array",
+                            "items": {
+                                "type": "number"
+                            },
+                            "description": "An empty list disables pagination."
+                        },
+                        "emptyState": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            },
+                            "description": "On an empty `getRecords` response, the slot rendered against the current form state."
+                        },
+                        "hasRecordUrl": {
+                            "type": "boolean"
+                        },
+                        "page": {
+                            "type": "integer"
+                        },
+                        "total": {
+                            "type": "integer"
+                        }
+                    },
+                    "required": [
+                        "columns",
+                        "direction",
+                        "filters",
+                        "hasRecordUrl",
+                        "page",
+                        "paginationPageOptions",
+                        "perPage",
+                        "records",
+                        "sort",
+                        "total"
                     ]
                 },
-                "page": {
-                    "type": "number"
-                },
-                "perPage": {
-                    "type": "number"
-                },
-                "paginationPageOptions": {
-                    "type": "array",
-                    "items": {
-                        "type": "number"
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "extraAttributes": {
+                            "$ref": "#/definitions/ExtraAttributes"
+                        },
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "sortable": {
+                                        "type": "boolean"
+                                    }
+                                },
+                                "required": [
+                                    "name",
+                                    "label",
+                                    "sortable"
+                                ],
+                                "additionalProperties": false
+                            }
+                        },
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {
+                                        "type": "string"
+                                    },
+                                    "cells": {
+                                        "type": "array",
+                                        "items": {
+                                            "$ref": "#/definitions/SchemaComponent"
+                                        }
+                                    }
+                                },
+                                "required": [
+                                    "key",
+                                    "cells"
+                                ],
+                                "additionalProperties": false
+                            },
+                            "description": "Each record keeps its exact key and one cell per column, in column order."
+                        },
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            }
+                        },
+                        "filterForms": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "array",
+                                "items": {
+                                    "$ref": "#/definitions/SchemaComponent"
+                                }
+                            }
+                        },
+                        "filterDrafts": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "appliedFilters": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "filterIndicators": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filter": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "removable": {
+                                        "type": "boolean"
+                                    },
+                                    "removeField": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    },
+                                    "color": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    }
+                                },
+                                "required": [
+                                    "filter",
+                                    "label",
+                                    "removable",
+                                    "removeField",
+                                    "color"
+                                ],
+                                "additionalProperties": false
+                            }
+                        },
+                        "sort": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "description": "The requested column, or `null` to use the server's default order."
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "description": "The position used to reload the current cursor page."
+                        },
+                        "perPage": {
+                            "type": "number"
+                        },
+                        "paginationPageOptions": {
+                            "type": "array",
+                            "items": {
+                                "type": "number"
+                            },
+                            "description": "An empty list disables pagination."
+                        },
+                        "emptyState": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            },
+                            "description": "On an empty `getRecords` response, the slot rendered against the current form state."
+                        },
+                        "hasRecordUrl": {
+                            "type": "boolean"
+                        },
+                        "page": {
+                            "type": "integer"
+                        },
+                        "hasMore": {
+                            "type": "boolean"
+                        }
                     },
-                    "description": "An empty list disables pagination."
+                    "required": [
+                        "columns",
+                        "direction",
+                        "filters",
+                        "hasMore",
+                        "hasRecordUrl",
+                        "page",
+                        "paginationPageOptions",
+                        "perPage",
+                        "records",
+                        "sort"
+                    ]
                 },
-                "total": {
-                    "type": "number"
-                },
-                "emptyState": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/SchemaComponent"
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "extraAttributes": {
+                            "$ref": "#/definitions/ExtraAttributes"
+                        },
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "sortable": {
+                                        "type": "boolean"
+                                    }
+                                },
+                                "required": [
+                                    "name",
+                                    "label",
+                                    "sortable"
+                                ],
+                                "additionalProperties": false
+                            }
+                        },
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "key": {
+                                        "type": "string"
+                                    },
+                                    "cells": {
+                                        "type": "array",
+                                        "items": {
+                                            "$ref": "#/definitions/SchemaComponent"
+                                        }
+                                    }
+                                },
+                                "required": [
+                                    "key",
+                                    "cells"
+                                ],
+                                "additionalProperties": false
+                            },
+                            "description": "Each record keeps its exact key and one cell per column, in column order."
+                        },
+                        "filters": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            }
+                        },
+                        "filterForms": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "array",
+                                "items": {
+                                    "$ref": "#/definitions/SchemaComponent"
+                                }
+                            }
+                        },
+                        "filterDrafts": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "appliedFilters": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "$ref": "#/definitions/FormValue"
+                            }
+                        },
+                        "filterIndicators": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "filter": {
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "type": "string"
+                                    },
+                                    "removable": {
+                                        "type": "boolean"
+                                    },
+                                    "removeField": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    },
+                                    "color": {
+                                        "type": [
+                                            "string",
+                                            "null"
+                                        ]
+                                    }
+                                },
+                                "required": [
+                                    "filter",
+                                    "label",
+                                    "removable",
+                                    "removeField",
+                                    "color"
+                                ],
+                                "additionalProperties": false
+                            }
+                        },
+                        "sort": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "description": "The requested column, or `null` to use the server's default order."
+                        },
+                        "direction": {
+                            "type": "string",
+                            "enum": [
+                                "asc",
+                                "desc"
+                            ]
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "description": "The position used to reload the current cursor page."
+                        },
+                        "perPage": {
+                            "type": "number"
+                        },
+                        "paginationPageOptions": {
+                            "type": "array",
+                            "items": {
+                                "type": "number"
+                            },
+                            "description": "An empty list disables pagination."
+                        },
+                        "emptyState": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/SchemaComponent"
+                            },
+                            "description": "On an empty `getRecords` response, the slot rendered against the current form state."
+                        },
+                        "hasRecordUrl": {
+                            "type": "boolean"
+                        },
+                        "previousCursor": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "nextCursor": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        }
                     },
-                    "description": "On an empty `getRecords` response, the slot rendered against the current form state."
-                },
-                "hasRecordUrl": {
-                    "type": "boolean"
+                    "required": [
+                        "columns",
+                        "direction",
+                        "filters",
+                        "hasRecordUrl",
+                        "nextCursor",
+                        "paginationPageOptions",
+                        "perPage",
+                        "previousCursor",
+                        "records",
+                        "sort"
+                    ]
                 }
-            },
-            "required": [
-                "columns",
-                "records",
-                "filters",
-                "sort",
-                "direction",
-                "page",
-                "perPage",
-                "paginationPageOptions",
-                "total",
-                "hasRecordUrl"
             ],
-            "additionalProperties": false,
             "description": "One page of a `table`, also returned by its `getRecords` method."
         },
         "TextColumnProps": {
@@ -8860,6 +9224,10 @@
                     ],
                     "description": "Only with `sort`."
                 },
+                "cursor": {
+                    "type": "string",
+                    "description": "A previous or next cursor returned by the same list."
+                },
                 "page": {
                     "type": "integer"
                 },
@@ -8950,31 +9318,95 @@
             "additionalProperties": false
         },
         "DataListResponse": {
-            "type": "object",
-            "properties": {
-                "records": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/DataRecord"
-                    }
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/DataRecord"
+                            }
+                        },
+                        "perPage": {
+                            "type": "integer"
+                        },
+                        "page": {
+                            "type": "integer"
+                        },
+                        "total": {
+                            "type": "integer"
+                        }
+                    },
+                    "required": [
+                        "page",
+                        "perPage",
+                        "records",
+                        "total"
+                    ]
                 },
-                "page": {
-                    "type": "integer"
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/DataRecord"
+                            }
+                        },
+                        "perPage": {
+                            "type": "integer"
+                        },
+                        "page": {
+                            "type": "integer"
+                        },
+                        "hasMore": {
+                            "type": "boolean"
+                        }
+                    },
+                    "required": [
+                        "hasMore",
+                        "page",
+                        "perPage",
+                        "records"
+                    ]
                 },
-                "perPage": {
-                    "type": "integer"
-                },
-                "total": {
-                    "type": "integer"
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "records": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/DataRecord"
+                            }
+                        },
+                        "perPage": {
+                            "type": "integer"
+                        },
+                        "previousCursor": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        },
+                        "nextCursor": {
+                            "type": [
+                                "string",
+                                "null"
+                            ]
+                        }
+                    },
+                    "required": [
+                        "nextCursor",
+                        "perPage",
+                        "previousCursor",
+                        "records"
+                    ]
                 }
-            },
-            "required": [
-                "records",
-                "page",
-                "perPage",
-                "total"
-            ],
-            "additionalProperties": false
+            ]
         },
         "DataOptionsResponse": {
             "type": "object",

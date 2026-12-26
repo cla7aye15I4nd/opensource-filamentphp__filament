@@ -35,7 +35,7 @@ type ResourceReader interface {
 	HasPage(name string) bool
 	URL() *ResourceURL
 	Find(ctx context.Context, key any, only ...string) (*Record, error)
-	Paginate(ctx context.Context, options ...ListOptions) (*pagination.Paginator[Record], error)
+	Paginate(ctx context.Context, options ...ListOptions) (*RecordPage, error)
 	resourceAPI() API
 	apiReader() ResourceReader
 	resourceDataSource() DataSource
@@ -52,7 +52,7 @@ type ResourceReader interface {
 	inspectionFacts(*inspectionRun, *inspectionPlacements) map[string]any
 	inspectPolicy(run *inspectionRun, ability resourceAbility) map[string]any
 	registeredActions() actionRegistry
-	paginate(ctx context.Context, read listRead, options ...ListOptions) (*pagination.Paginator[Record], *resolvedList, error)
+	paginate(ctx context.Context, read listRead, options ...ListOptions) (*RecordPage, *resolvedList, error)
 	resourceSlug() string
 	resourceModel() reflect.Type
 	resourcePages() ([]*Page, error)
@@ -313,7 +313,7 @@ func (r *Resource[T]) GetTableForList(name string) *Table {
 	// The registered resource's conditions apply in the query instead.
 	table.defaults.conditions = nil
 	slug := r.slug
-	table.list = &tableList{slug: slug, name: name}
+	table.list = &tableList{slug: slug, name: name, paginationMode: definition.paginationMode}
 	table.checkFilters = checkFilterModels[T]
 
 	table.resource = func(ctx *Context) (ResourceReader, error) {
@@ -324,7 +324,7 @@ func (r *Resource[T]) GetTableForList(name string) *Table {
 
 		return resource, resource.AuthorizeViewAny(ctx)
 	}
-	table.query = func(ctx *Context, read listRead, request ListOptions) (*pagination.Paginator[Record], *resolvedList, error) {
+	table.query = func(ctx *Context, read listRead, request ListOptions) (*RecordPage, *resolvedList, error) {
 		resource, err := registeredResource[T](ctx, slug)
 		if err != nil {
 			return nil, nil, err
@@ -337,20 +337,12 @@ func (r *Resource[T]) GetTableForList(name string) *Table {
 			return nil, nil, errors.New("filament: unknown resource list")
 		}
 
-		query, err := resource.query(ctx, nil, list.modifiers)
-		if err != nil {
-			return nil, nil, err
-		}
-		query, err = applyListConditions(ctx, query, list.conditions)
-		if err != nil {
-			return nil, nil, err
-		}
 		var only []string
 		if resource.list != nil && resource.list.only != nil || resource.lists[name] != nil && resource.lists[name].only != nil {
 			only = list.only
 		}
 
-		return tablePage(ctx, query, resource, only, read, request)
+		return tablePage(ctx, nil, resource, list, only, read, request)
 	}
 
 	return table
@@ -442,14 +434,14 @@ func (r *Resource[T]) findViewableRecord(ctx context.Context, key any) (*T, erro
 	return &record, nil
 }
 
-// Paginate counts the scoped list and loads only the requested page.
-func (r *Resource[T]) Paginate(ctx context.Context, options ...ListOptions) (*pagination.Paginator[Record], error) {
+// Paginate loads the requested page using the list's pagination mode.
+func (r *Resource[T]) Paginate(ctx context.Context, options ...ListOptions) (*RecordPage, error) {
 	page, _, err := r.paginate(ctx, listRead{}, options...)
 
 	return page, err
 }
 
-func (r *Resource[T]) paginate(ctx context.Context, read listRead, options ...ListOptions) (*pagination.Paginator[Record], *resolvedList, error) {
+func (r *Resource[T]) paginate(ctx context.Context, read listRead, options ...ListOptions) (*RecordPage, *resolvedList, error) {
 	if err := r.AuthorizeViewAny(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -459,7 +451,7 @@ func (r *Resource[T]) paginate(ctx context.Context, read listRead, options ...Li
 		return nil, nil, err
 	}
 
-	query, err := r.query(ctx, nil, selection.definition.modifiers)
+	query, err := r.query(ctx, nil, selection.definition.modifiers, selection.mode)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -473,13 +465,16 @@ func (r *Resource[T]) paginate(ctx context.Context, read listRead, options ...Li
 	return paginateModels(ctx, query, r.key, selection, r)
 }
 
-func paginateModels[T any](ctx context.Context, query *model.Builder[T], key db.Field, selection *resolvedList, resource *Resource[T]) (*pagination.Paginator[Record], *resolvedList, error) {
+func paginateModels[T any](ctx context.Context, query *model.Builder[T], key db.Field, selection *resolvedList, resource *Resource[T]) (*RecordPage, *resolvedList, error) {
 	query, err := selection.pageQuery(ctx, query, key.Column)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	pageNumber := pagination.Page{Number: selection.options.Page, Size: selection.options.PerPage}
+	if selection.mode != PaginationModeDefault {
+		return uncountedModels(ctx, query, key, selection, resource)
+	}
 	var results *pagination.Paginator[T]
 	if resource != nil && resource.version == nil && !checksRecords(selection.fields) {
 		results, err = query.Select(readColumns(key.Column, selection.fields)...).Paginate[T](ctx, pageNumber)
@@ -508,7 +503,7 @@ func paginateModels[T any](ctx context.Context, query *model.Builder[T], key db.
 		return nil, nil, err
 	}
 
-	return page, selection, nil
+	return countedPage(page, selection), selection, nil
 }
 
 func (r *Resource[T]) resolveList(ctx context.Context, read listRead, options ...ListOptions) (*resolvedList, error) {
@@ -557,7 +552,18 @@ func (r *Resource[T]) resolveList(ctx context.Context, read listRead, options ..
 	read.denied = denied
 	read.checkModel = checkFilterModels[T]
 
-	return definition.resolve(ctx, request, fields, read)
+	selection, err := definition.resolve(ctx, request, fields, read)
+	if err == nil && selection.mode == PaginationModeCursor {
+		channel := "resource"
+		if read.fromAPI {
+			channel = "api"
+		} else if read.offered != nil {
+			channel = "data"
+		}
+		selection.source = []string{channel, r.slug}
+	}
+
+	return selection, err
 }
 
 // Named lists inherit the default list, which inherits the table's settings.
@@ -700,7 +706,7 @@ func (r *Resource[T]) findModel(ctx context.Context, key any, lock bool) (T, err
 		lookup = nil
 	}
 
-	query, err := r.query(ctx, lookup, nil)
+	query, err := r.query(ctx, lookup, nil, PaginationModeDefault)
 	if err != nil {
 		return zero, err
 	}
@@ -724,7 +730,7 @@ func (r *Resource[T]) findInQuery(ctx context.Context, query *model.Builder[T], 
 	return query.Find(ctx, key)
 }
 
-func (r *Resource[T]) query(ctx context.Context, lookup any, listModifiers []any) (*model.Builder[T], error) {
+func (r *Resource[T]) query(ctx context.Context, lookup any, listModifiers []any, mode PaginationMode) (*model.Builder[T], error) {
 	tenant, err := r.verifiedTenant(ctx)
 	if err != nil {
 		return nil, err
@@ -738,14 +744,19 @@ func (r *Resource[T]) query(ctx context.Context, lookup any, listModifiers []any
 	}
 	query := ownership.newQuery()
 	for _, modify := range r.modifiers {
-		query = restrictQuery(query, modify(ctx, ownership.newQuery()), r.key.Column, lookup)
+		scope := modify(ctx, ownership.newQuery())
+		// Keep a single lookup from materializing every key in the scope on SQLite.
+		if lookup != nil {
+			scope = scope.WhereEq(r.key.Column, lookup)
+		}
+		query = restrictQuery(query, scope.Reorder().Select(r.key.Column), r.key.Column, mode)
 	}
 	for _, modifier := range listModifiers {
 		modify, ok := modifier.(func(context.Context, *model.Builder[T]) *model.Builder[T])
 		if !ok {
 			return nil, errors.New("filament: list query must use the resource model")
 		}
-		query = restrictQuery(query, modify(ctx, ownership.newQuery()), r.key.Column, nil)
+		query = restrictQuery(query, modify(ctx, ownership.newQuery()).Reorder().Select(r.key.Column), r.key.Column, mode)
 	}
 
 	return query, nil
@@ -753,13 +764,26 @@ func (r *Resource[T]) query(ctx context.Context, lookup any, listModifiers []any
 
 // Intersect keys so a replacement builder, a raw OR or a join cannot
 // discard earlier restrictions or repeat a record in the result.
-func restrictQuery[T any](query, scope *model.Builder[T], key string, lookup any) *model.Builder[T] {
-	// Keep a single lookup from materializing every key in the scope on SQLite.
-	if lookup != nil {
-		scope = scope.WhereEq(key, lookup)
+func restrictQuery[T any](query *model.Builder[T], keys *db.Query, key string, mode PaginationMode) *model.Builder[T] {
+	if mode == PaginationModeDefault {
+		return query.WhereIn(key, keys)
 	}
 
-	return query.WhereIn(key, scope.Reorder().Select(key))
+	return query.WhereExists(correlatedKeys[T](keys, key))
+}
+
+func correlatedKeys[T any](keys *db.Query, key string) *db.Query {
+	alias := "filament_scope"
+	table := modelTable[T]()
+	if separator := strings.LastIndex(table, "."); separator >= 0 {
+		table = table[separator+1:]
+	}
+	if strings.EqualFold(table, alias) {
+		alias += "_keys"
+	}
+
+	// tenantquery:allow db.TableSub: Seek into the scoped keys without materializing the entire set before the page limit.
+	return db.TableSub(keys, alias).WhereColumn(alias+"."+key, "=", modelTable[T]()+"."+key).SelectRaw("1")
 }
 
 func modelKey[T any]() (db.Field, reflect.Type) {

@@ -128,7 +128,13 @@ laravel.Options{
 }
 ```
 
-`Records()` returns each record with its key and attributes. Its `options` hold `Filters`, `Sort`, `Direction`, `Page`, `PerPage`, `Search` and `Keys`, and its result may be every matching record as a `[]filament.Record` or a `*pagination.Paginator[filament.Record]` for the requested page. Filament has already validated each input against the list. `Keys` lists the records a lookup needs.
+`Records()` returns each record with its key and attributes. Its `options` hold `Filters`, `Sort`, `Direction`, `Page`, `Cursor`, `PerPage`, `Search` and `Keys`. Filament has already validated each input against the list. `Keys` lists the records a lookup needs.
+
+By default, return every matching record as a `[]filament.Record` or a `*pagination.Paginator[filament.Record]` for the requested page. If you set a [pagination mode](overview#choosing-a-pagination-mode) on the source's list, return the [matching paginator](../tables/overview#supplying-your-own-records) for list requests.
+
+Use `options.PaginationMode` to distinguish a cursor list from a select's first page. Options and key lookups use `filament.PaginationModeSimple` and accept a numbered paginator or all matching records. To return different paginator types, use `filament.RecordPaginator` as the callback's return type.
+
+Cursor callbacks receive the validated native cursor in `options.Cursor`; parse it with `pagination.ParseCursor()` when nonempty.
 
 An attribute's `AuthorizeView()` callback receives each row's attributes as its record, so read them with `ctx.Subject[map[string]any]()`, which returns nil before the read. When the same attribute also describes a `Country` model, check `ctx.SubjectType()` before calling `Subject()`, since asking for another type returns an error.
 
@@ -144,5 +150,7 @@ Send a JSON object with `Content-Type: application/json`. Use the [React data he
 | `{"optionLabels": ["3", "8"]}` | `{"optionLabels": {"3": "Oak"}}` |
 
 Send `{}` for the first page of the default list. Leave out `attributes` to receive every value the source offers. Options are labelled by the record title, and `search` matches it.
+
+Simple pagination returns `hasMore` instead of `total`. Cursor pagination returns `previousCursor` and `nextCursor` instead of `page` and `total`. Send a non-null cursor as `cursor` with the same list, filters, sort and page size.
 
 An unknown input, or a value the list doesn't offer, returns 422 with `{"message": "Invalid data request.", "parameter": "sort"}`. A guest receives 401. A user who can't access the resource receives 403 for a list, and 404 for a record, as does an unknown list or record.

@@ -24,6 +24,8 @@ use crate::resources::SelectedField;
 use crate::resources::record_list::filter_error;
 use crate::resources::{AttributeName, InvalidSelection, Rule, invalid_selection};
 use crate::schemas::Component;
+#[cfg(feature = "database")]
+use crate::tables::PaginationMode;
 use rule_builder::RuleBuilder;
 
 /// A filter for nested groups of rules joined with AND or OR.
@@ -390,6 +392,7 @@ impl<A> QueryBuilder<A> {
         &self,
         access: &A,
         scope: &Builder<M>,
+        mode: PaginationMode,
         group: &Value,
         attributes: &[SelectedField<M>],
         required: &mut Vec<&'static str>,
@@ -397,7 +400,7 @@ impl<A> QueryBuilder<A> {
         let mut conditions = Vec::new();
         for rule in group["rules"].as_array().expect("validated group") {
             if rule.get("rules").is_some() {
-                conditions.extend(self.condition(access, scope, rule, attributes, required)?);
+                conditions.extend(self.condition(access, scope, mode, rule, attributes, required)?);
                 continue;
             }
             let (operator, selected) = self.operator(rule).expect("validated rule");
@@ -412,7 +415,7 @@ impl<A> QueryBuilder<A> {
                 .find(|column| column.field == selected.attribute)
                 .ok_or_else(|| laravel::Error::msg("unavailable resource attribute"))?;
             let expression = db::col(format!("{}.{}", M::META.table, column.name));
-            conditions.push(operator.condition(access, scope, expression, &selected)?);
+            conditions.push(operator.condition(access, scope, mode, expression, &selected)?);
         }
         Ok(if conditions.is_empty() {
             None

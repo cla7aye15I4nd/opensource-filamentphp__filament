@@ -268,6 +268,28 @@ button.fi-ta-col,
         font-weight: var(--font-weight-medium, 500);
     }
 
+    &.fi-simple {
+        & .fi-pagination-previous-btn {
+            @apply justify-self-start;
+        }
+
+        & .fi-pagination-records-per-page-select-ctn {
+            @apply col-start-2 mx-auto;
+        }
+
+        & .fi-pagination-next-btn {
+            @apply col-start-3 ms-auto justify-self-end;
+        }
+    }
+
+    &.fi-simple .fi-btn .fi-icon,
+    & .fi-pagination-item-btn .fi-icon {
+        &:dir(rtl),
+        [dir='rtl'] & {
+            transform: scaleX(-1);
+        }
+    }
+
     & .fi-select-input-ctn {
         @apply min-w-16;
     }
@@ -316,11 +338,6 @@ button.fi-ta-col,
 
         & .fi-icon {
             @apply text-fi-muted;
-
-            &:dir(rtl),
-            [dir='rtl'] & {
-                transform: scaleX(-1);
-            }
         }
 
         &:hover:not(:disabled, [aria-disabled='true'], [data-current]) {

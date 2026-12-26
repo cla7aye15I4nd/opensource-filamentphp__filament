@@ -485,6 +485,10 @@ This example assumes the `active` route exposes `name` and `status`, allows sort
 
 Pass each parameter once. Use `sort=name` for ascending order or `sort=-name` for descending order. You may sort by one attribute. Pages start at 1.
 
+Set the [pagination mode](overview#choosing-a-pagination-mode) on the resource list or the API route. With simple pagination, `meta.hasMore` replaces `meta.total`.
+
+With cursor pagination, `meta.previousCursor` and `meta.nextCursor` replace `meta.page` and `meta.total`. Pass a non-null cursor as `page[cursor]` instead of `page[number]`, keeping the same list, search term, filters, sort and page size. An invalid cursor returns `400`.
+
 ### Searching and sorting by attribute
 
 Lists use the attributes marked `searchable()` and `sortable()` on the enum or on a manual declaration. For example, `GET /api/staff/orders?searchTerm=London&sort=-total` searches the city and sorts by highest total first.

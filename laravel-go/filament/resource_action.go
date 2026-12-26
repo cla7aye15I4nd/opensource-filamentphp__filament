@@ -257,7 +257,7 @@ func (r *Resource[T]) bindResourceAction(template *Action, policy func(context.C
 			if r.pageRecordKey(ctx) == "" || auth.ID(ctx) == "" {
 				return nil, nil
 			}
-			query, err := r.query(ctx, nil, nil)
+			query, err := r.query(ctx, nil, nil, PaginationModeDefault)
 			if err != nil {
 				return nil, err
 			}

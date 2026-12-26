@@ -300,15 +300,16 @@ impl<M: Model + Serialize, A: Send + Sync + 'static> Resource<M, A> {
                 .with_context(context, false)
                 .narrowed_by(&api.reads)
                 .await
-                .map_err(selection_error)?
-                .map(object);
+                .map_err(selection_error)?;
+            let mut meta = Value::Object(Map::new());
+            page.pagination.append_to(&mut meta, page.page, page.size);
             return Ok(Json(Payload {
-                data: page.items(),
-                meta: Some(Meta {
-                    page: page.current_page(),
-                    per_page: page.per_page(),
-                    total: page.total(),
-                }),
+                meta: Some(meta),
+                data: page
+                    .into_items()
+                    .into_iter()
+                    .map(object)
+                    .collect::<Vec<_>>(),
             })
             .into_response());
         }
@@ -338,15 +339,7 @@ struct ResourceObject<'a> {
 struct Payload<T> {
     data: T,
     #[serde(skip_serializing_if = "Option::is_none")]
-    meta: Option<Meta>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Meta {
-    page: u64,
-    per_page: u64,
-    total: u64,
+    meta: Option<Value>,
 }
 
 pub(crate) trait Definition: Any + fmt::Debug + Send + Sync {
@@ -576,6 +569,7 @@ fn selection<'a, M: Model, A>(
                 }
                 current.sort(field).direction(direction)
             }
+            "page[cursor]" => current.cursor(value),
             "page[number]" | "page[size]" => {
                 let number = value
                     .parse::<u32>()
@@ -652,6 +646,7 @@ fn selection_error(error: laravel::Error) -> laravel::Error {
     }
     invalid_parameter(match field.as_str() {
         "page" => "page[number]",
+        "cursor" => "page[cursor]",
         "perPage" => "page[size]",
         name => name,
     })

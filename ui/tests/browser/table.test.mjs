@@ -70,6 +70,85 @@ const table = {
     ],
 }
 
+test('simple pagination keeps the size selector and resets the page when it changes', async (context) => {
+    const { total: _total, ...props } = table.props
+    const requests = []
+    const page = await schemaPage(
+        context,
+        [{ ...table, props: { ...props, hasMore: true } }],
+        ({ arguments: selection }) => {
+            requests.push(selection)
+            return {
+                result: { ...props, ...selection, filters: [], hasMore: false },
+            }
+        },
+    )
+    const navigation = page.getByRole('navigation')
+    const next = navigation.getByRole('button', { name: 'Next' })
+    const pending = Promise.withResolvers()
+    await page.route('http://filament.test/', (route) => pending.resolve(route), {
+        times: 1,
+    })
+    await next.press('Enter')
+    const route = await pending.promise
+    await expect(next).toBeDisabled()
+    await expect(next).toBeFocused()
+    await route.fallback()
+    await expect(navigation.getByRole('button')).toHaveText(['Previous'])
+    await expect(navigation.getByRole('button')).toBeFocused()
+    await checkAccessibility(page)
+    await navigation.getByLabel('Per page').selectOption('5')
+    await expect(navigation.getByRole('button')).toHaveCount(0)
+    await expect(navigation.getByLabel('Per page')).toHaveValue('5')
+    expect(requests.map(({ page, perPage }) => [page, perPage])).toEqual([
+        [2, 1],
+        [1, 5],
+    ])
+})
+
+test('cursor navigation follows the server and starts over on a new sort', async (context) => {
+    const { page: _page, total: _total, ...props } = table.props
+    const first = { ...props, previousCursor: null, nextCursor: 'forward' }
+    const requests = []
+    const page = await schemaPage(
+        context,
+        [{ ...table, props: first }],
+        ({ arguments: selection }) => {
+            requests.push(selection)
+            return {
+                result:
+                    selection.cursor === 'forward'
+                        ? {
+                              ...props,
+                              cursor: selection.cursor,
+                              records: [record('2', 'Pine', 'closed')],
+                              previousCursor: 'back',
+                              nextCursor: null,
+                          }
+                        : first,
+            }
+        },
+    )
+    const navigation = page.getByRole('navigation')
+    const next = navigation.getByRole('button', { name: 'Next' })
+    await expect(navigation.getByRole('button')).toHaveText(['Next'])
+    await next.click()
+    await expect(page.getByRole('table')).toContainText('Pine')
+    await expect(navigation.getByRole('button')).toHaveText(['Previous'])
+    await navigation.getByRole('button', { name: 'Previous' }).click()
+    await next.click()
+    await expect(page.getByRole('table')).toContainText('Pine')
+    await page.getByRole('button', { name: 'Name', exact: true }).click()
+    await expect(next).toBeVisible()
+    expect(requests.map(({ cursor }) => cursor)).toEqual([
+        'forward',
+        'back',
+        'forward',
+        undefined,
+    ])
+    expect(requests.every((selection) => !('page' in selection))).toBe(true)
+})
+
 test('two embedded tables with the same key and URL page independently', async (context) => {
     const props = { nodes: [table], url: '/_schemas/resources/projects' }
     const page = await schemaPage(context, [

@@ -5,7 +5,7 @@ use super::super::{InvalidSelection, invalid_selection, valid_segment};
 use crate::panel::is_json;
 use crate::tables::Direction;
 
-const INPUTS: [&str; 10] = [
+const INPUTS: [&str; 11] = [
     "key",
     "list",
     "attributes",
@@ -14,6 +14,7 @@ const INPUTS: [&str; 10] = [
     "direction",
     "page",
     "perPage",
+    "cursor",
     "options",
     "optionLabels",
 ];
@@ -33,6 +34,7 @@ pub(crate) struct DataRequest {
     pub direction: Direction,
     pub page: u64,
     pub per_page: Option<u64>,
+    pub cursor: Option<String>,
     pub has_options: bool,
     pub search: Option<String>,
     pub option_labels: Option<Vec<String>>,
@@ -60,6 +62,13 @@ impl DataRequest {
         let is_lookup = body.contains_key("key");
         let has_options = body.contains_key("options");
         let has_labels = body.contains_key("optionLabels");
+        let cursor = match body.get("cursor") {
+            None => None,
+            Some(Value::String(cursor)) if !is_lookup && !has_options && !has_labels => {
+                Some(cursor.clone())
+            }
+            Some(_) => return Err(invalid_selection("cursor")),
+        };
         if usize::from(is_lookup) + usize::from(has_options) + usize::from(has_labels) > 1 {
             return Err(invalid_selection(if is_lookup { "key" } else { "options" }));
         }
@@ -180,6 +189,7 @@ impl DataRequest {
             direction,
             page,
             per_page,
+            cursor,
             has_options,
             search,
             option_labels,

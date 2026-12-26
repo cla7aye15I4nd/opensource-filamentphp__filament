@@ -25,7 +25,9 @@ use Filament\Schemas\Components\EmptyState;
 use Filament\Schemas\Method;
 use Filament\Schemas\Slot;
 use Filament\Tables\Columns\Column;
-use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Filament\Tables\Enums\PaginationMode;
+use Illuminate\Contracts\Pagination\CursorPaginator;
+use Illuminate\Contracts\Pagination\Paginator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
@@ -127,7 +129,7 @@ class Table extends Component
     public function listDefaults(RecordList $list, string $resourceSlug, ?string $name = null, string $pluralModelLabel = 'records'): static
     {
         $this->key ??= ($name === null) ? $resourceSlug : "{$resourceSlug}:{$name}";
-        $this->defaults = $list;
+        $this->defaults = RecordList::make()->withDefaults($list);
         $this->resourceSlug = $resourceSlug;
         $this->listName = $name;
         $this->pluralModelLabel = $pluralModelLabel;
@@ -201,6 +203,18 @@ class Table extends Component
         ($this->defaults ??= RecordList::make())->defaultSort($column, $direction);
 
         return $this;
+    }
+
+    public function paginationMode(PaginationMode | Closure | null $mode): static
+    {
+        ($this->defaults ??= RecordList::make())->paginationMode($mode);
+
+        return $this;
+    }
+
+    public function getPaginationMode(): PaginationMode
+    {
+        return $this->defaults?->getPaginationMode() ?? PaginationMode::Default;
     }
 
     /** @param array<int, mixed> | Closure $condition */
@@ -349,10 +363,11 @@ class Table extends Component
         $sort = $arguments['sort'] ?? null;
         $direction = $arguments['direction'] ?? 'asc';
         $page = $arguments['page'] ?? 1;
+        $cursor = $arguments['cursor'] ?? null;
         $perPage = $arguments['perPage'] ?? null;
         $key = $arguments['key'] ?? null;
 
-        if (! is_array($input) || (($sort !== null) && ! is_string($sort)) || ! is_string($direction) || ! is_int($page) || (($perPage !== null) && ! is_int($perPage))) {
+        if (! is_array($input) || (($sort !== null) && ! is_string($sort)) || ! is_string($direction) || ! is_int($page) || (($perPage !== null) && ! is_int($perPage)) || (($cursor !== null) && ! is_string($cursor))) {
             throw ValidationException::withMessages(['arguments' => 'The table selection is invalid.']);
         }
 
@@ -370,11 +385,15 @@ class Table extends Component
 
         try {
             $useDefaults = ! array_key_exists('filters', $arguments);
-            [$rows, $total, $selection] = $this->loadRecords($context, $filters, $sort, $direction, $page, $perPage, $opening, $useDefaults);
+            [$rows, $pagination, $selection] = $this->loadRecords($context, $filters, $sort, $direction, $page, $perPage, $opening, $useDefaults, $cursor);
 
-            if (! $opening && ($page > 1) && ($rows === []) && ($page > ($lastPage = max(1, (int) ceil($total / $selection->perPage))))) {
-                $page = $lastPage;
-                [$rows, $total, $selection] = $this->loadRecords($context, $filters, $sort, $direction, $page, $perPage, $opening, $useDefaults);
+            if (! $opening && ($rows === []) && (($page > 1) || ($cursor !== null))) {
+                $lastPage = is_int($pagination['total'] ?? null) ? max(1, (int) ceil($pagination['total'] / $selection->perPage)) : 1;
+
+                if (($cursor !== null) || ($page > $lastPage)) {
+                    $cursor = null;
+                    [$rows, $pagination, $selection] = $this->loadRecords($context, $filters, $sort, $direction, $lastPage, $perPage, $opening, $useDefaults, null);
+                }
             }
         } catch (InvalidSelection $exception) {
             throw ValidationException::withMessages(['arguments.' . $exception->field => $exception->getMessage()]);
@@ -422,39 +441,42 @@ class Table extends Component
                 'cells' => array_map(static fn (Column $column): array => $column->render($context, $selection->recordFor($record, $column->getName())), $columns),
             ], array_values($records)),
             ...$this->renderFilters($context, $selection),
-            'sort' => $sort, 'direction' => $direction, 'page' => $page, 'perPage' => $selection->perPage,
+            'sort' => $sort, 'direction' => $direction,
+            ...$pagination,
+            ...($cursor !== null ? ['cursor' => $cursor] : []),
             'paginationPageOptions' => (($this->records !== null) && ! $this->isPaginated) ? [] : $selection->pageOptions,
-            'total' => $total,
             'hasRecordUrl' => $url !== null,
         ];
     }
 
     /**
      * @param  array<string, mixed>  $filters
-     * @return array{list<Record>, int, ListSelection}
+     * @return array{list<Record>, array<string, mixed>, ListSelection}
      */
-    private function loadRecords(Context $context, array $filters, ?string $sort, string $direction, int $page, ?int $perPage, bool $opening, bool $useDefaults): array
+    private function loadRecords(Context $context, array $filters, ?string $sort, string $direction, int $page, ?int $perPage, bool $opening, bool $useDefaults, ?string $cursor): array
     {
         $list = $this->defaults === null ? RecordList::make() : clone $this->defaults;
+        $scope = ['table', request()->path(), $this->resourceSlug, $this->listName, $context->getComponentDefinitionPath(), $context->getContainer()];
 
         if ($this->query !== null) {
             $source = $context->evaluate($this->query, $this);
-            $resource = null;
+            $resource = $source instanceof Resource ? $source : null;
+            $resource?->authorizeViewAny();
             $registeredTable = null;
             $registeredList = null;
+            $mode = $list->getPaginationMode();
+            $list->paginationMode($mode);
 
-            if ($source instanceof Resource) {
-                $resource = $source;
-                $resource->authorizeViewAny();
+            if ($resource !== null) {
                 [$registeredTable, $registeredList] = $resource->resolveTableList($this->listName);
-                $source = $resource->scopedQuery($registeredList);
+                $source = $resource->scopedQuery($registeredList, $mode);
             }
 
             if (! $source instanceof Builder) {
                 throw new LogicException('A table query must return an Eloquent builder.');
             }
 
-            $query = $this->modelQuery(clone $source);
+            $query = $this->modelQuery(clone $source, $mode);
             $bound = $this->getBoundAttributes();
             $requested = $bound;
             $requirements = [];
@@ -513,29 +535,31 @@ class Table extends Component
                 }
             }
 
-            $results = $this->paginateQuery($query, $inputs, $page, validateInput: true);
+            $results = $this->paginateQuery($query, $inputs, $page, true, $cursor, $scope);
 
-            return [array_values($results->items()), $results->total(), $selection];
+            return [array_values($results->items()), ListSelection::pagination($results), $selection];
         }
 
         if (! $this->isPaginated) {
             if ($page !== 1) {
                 throw new InvalidSelection('page');
             }
-            $list->paginated([10]);
+            $list->paginated([10])->paginationMode(PaginationMode::Default);
         }
 
         $selection = $list->select($this->getBoundAttributes(), $filters, $sort, $direction, $page, $perPage, columns: $this->getColumns(), tableContext: $context, useDefaults: $useDefaults);
+        $position = $selection->resolveCursor($scope, $page, $cursor);
         $results = $context->evaluate($this->records, $this, [
             'filters' => $selection->values,
             'sort' => [$selection->sort, $selection->direction],
             'sortColumn' => $selection->sort,
             'sortDirection' => $selection->direction,
-            'page' => $page,
+            'page' => $position?->encode() ?? $page,
+            'paginationMode' => $selection->paginationMode,
             'recordsPerPage' => $selection->perPage,
         ]);
 
-        if ($this->isPaginated !== ($results instanceof LengthAwarePaginator) || ! is_iterable($results)) {
+        if ($this->isPaginated !== ($results instanceof Paginator || $results instanceof CursorPaginator) || ! is_iterable($results)) {
             throw new LogicException('Return a keyed paginator for a paginated table or keyed records otherwise.');
         }
 
@@ -558,7 +582,7 @@ class Table extends Component
             $rows[] = app(Record::class, ['key' => $key, 'attributes' => $values]);
         }
 
-        return [$rows, $results instanceof LengthAwarePaginator ? $results->total() : count($rows), $selection];
+        return [$rows, $this->isPaginated ? $selection->customPagination($results) : ['page' => 1, 'perPage' => $selection->perPage, 'total' => count($rows)], $selection];
     }
 
     /** @return array<string, mixed> */

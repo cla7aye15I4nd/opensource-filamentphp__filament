@@ -15,6 +15,18 @@ pub(crate) use table::{Caller, ResolveAccess};
 pub use table::{EmptyStateContent, ListOptions, Records, Table};
 pub use text_column::TextColumn;
 
+/// How a table or record list moves between pages.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PaginationMode {
+    /// Numbered pages with the total number of matches.
+    #[default]
+    Default,
+    /// Numbered pages with a lookahead instead of a count.
+    Simple,
+    /// Seek before or after a record without counting or skipping rows.
+    Cursor,
+}
+
 /// The order requested from a standalone table's record provider.
 #[cfg(not(feature = "database"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

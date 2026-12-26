@@ -5,7 +5,9 @@ namespace Filament\Resources;
 use Closure;
 use Filament\Contracts\HasAttribute;
 use Filament\Http\DataController;
-use Illuminate\Pagination\LengthAwarePaginator;
+use Filament\Tables\Enums\PaginationMode;
+use Illuminate\Contracts\Pagination\CursorPaginator;
+use Illuminate\Contracts\Pagination\Paginator;
 use Illuminate\Support\Facades\Route;
 use LogicException;
 
@@ -175,24 +177,26 @@ class DataSource
             return ['options' => [], 'hasMore' => false];
         }
 
+        if ($request->hasOptions) {
+            $list = (clone $list)->paginationMode(PaginationMode::Simple);
+        }
+
         $sort = $request->hasOptions ? null : $request->sort;
         $selection = $list->select($offered, $request->hasOptions ? [] : $request->filters, $sort, $request->direction, $request->page, $request->hasOptions ? null : $request->perPage, $this->getOnly());
         $attributes = $request->selectAttributes($selection->attributes);
 
-        [$rows, $total] = $this->fetch($offered, $request->page, $selection->perPage, $selection->values, $selection->sort, $selection->direction, $request->search);
+        [$rows, $pagination] = $this->fetch($offered, $request->page, $selection->perPage, $selection->values, $selection->sort, $selection->direction, $request->search, selection: $request->hasOptions ? null : $selection, cursor: $request->cursor);
 
         if ($request->hasOptions) {
             return [
                 'options' => array_map(static fn (int | string $key, array $values): array => ['value' => (string) $key, 'label' => self::label($values, $title, $key)], array_keys($rows), $rows),
-                'hasMore' => ($request->page * $selection->perPage) < $total,
+                'hasMore' => $pagination['hasMore'] ?? (($request->page * $selection->perPage) < $pagination['total']),
             ];
         }
 
         return [
             'records' => array_map(static fn (int | string $key, array $values): array => ['key' => (string) $key, 'attributes' => (object) array_intersect_key($values, $attributes)], array_keys($rows), $rows),
-            'page' => $request->page,
-            'perPage' => $selection->perPage,
-            'total' => $total,
+            ...$pagination,
         ];
     }
 
@@ -214,15 +218,17 @@ class DataSource
      * @param  array<string, Attribute>  $offered
      * @param  array<string, scalar | array<array-key, mixed>>  $filters
      * @param  list<string> | null  $keys
-     * @return array{array<int | string, array<string, mixed>>, int}
+     * @return array{array<int | string, array<string, mixed>>, array<string, mixed>}
      */
-    private function fetch(array $offered, int $page, int $recordsPerPage, array $filters = [], ?string $sortColumn = null, string $sortDirection = 'asc', ?string $search = null, ?array $keys = null): array
+    private function fetch(array $offered, int $page, int $recordsPerPage, array $filters = [], ?string $sortColumn = null, string $sortDirection = 'asc', ?string $search = null, ?array $keys = null, ?ListSelection $selection = null, ?string $cursor = null): array
     {
+        $position = $selection?->resolveCursor(['source', $this->name], $page, $cursor);
         $results = $this->evaluate($this->records ?? throw new LogicException('A standalone data source needs `records()`.'), [
             'filters' => $filters,
             'sortColumn' => $sortColumn,
             'sortDirection' => $sortDirection,
-            'page' => $page,
+            'page' => $position?->encode() ?? $page,
+            'paginationMode' => $selection->paginationMode ?? PaginationMode::Simple,
             'recordsPerPage' => $recordsPerPage,
             'search' => $search,
             'keys' => $keys,
@@ -252,11 +258,19 @@ class DataSource
             $rows[$key] = array_filter($row, static fn (string $name): bool => isset($offered[$name]) && $offered[$name]->canViewAttribute($row), ARRAY_FILTER_USE_KEY);
         }
 
-        if ($results instanceof LengthAwarePaginator) {
-            return [$rows, $results->total()];
+        if (($selection !== null) && ($results instanceof Paginator || $results instanceof CursorPaginator || $selection->paginationMode !== PaginationMode::Default)) {
+            return [$rows, $selection->customPagination($results)];
+        }
+
+        if ($results instanceof CursorPaginator) {
+            throw new LogicException('Return numbered pages or all matching records for options and lookups.');
+        }
+
+        if ($results instanceof Paginator) {
+            return [$rows, ListSelection::pagination($results)];
         }
 
         // Without a paginator, the callback returned every matching record.
-        return [array_slice($rows, ($page - 1) * $recordsPerPage, $recordsPerPage, preserve_keys: true), count($rows)];
+        return [array_slice($rows, ($page - 1) * $recordsPerPage, $recordsPerPage, preserve_keys: true), ['page' => $page, 'perPage' => $recordsPerPage, 'total' => count($rows)]];
     }
 }

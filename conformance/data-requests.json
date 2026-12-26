@@ -30,6 +30,49 @@
     "cases": [
         {
             "path": "/admin/_data/projects",
+            "json": { "list": "simple", "attributes": ["name"], "page": 2 },
+            "status": 200,
+            "response": {
+                "records": [
+                    { "key": "4", "attributes": { "name": "Fir" } },
+                    { "key": "1", "attributes": { "name": "Oak" } }
+                ],
+                "page": 2,
+                "perPage": 2,
+                "hasMore": true
+            }
+        },
+        {
+            "path": "/admin/_data/projects",
+            "json": { "list": "cursor", "filters": { "status": "closed" }, "attributes": ["name"] },
+            "status": 200,
+            "response": {
+                "records": [{ "key": "4", "attributes": { "name": "Fir" } }],
+                "perPage": 2,
+                "previousCursor": null,
+                "nextCursor": null
+            }
+        },
+        {
+            "path": "/admin/_data/projects",
+            "json": { "list": "cursor", "cursor": "invalid" },
+            "status": 422,
+            "parameter": "cursor"
+        },
+        {
+            "path": "/admin/_data/projects",
+            "json": { "list": "cursor", "cursor": null },
+            "status": 422,
+            "parameter": "cursor"
+        },
+        {
+            "path": "/admin/_data/projects",
+            "json": { "list": "cursor", "page": 2 },
+            "status": 422,
+            "parameter": "page"
+        },
+        {
+            "path": "/admin/_data/projects",
             "caller": "guest",
             "json": {},
             "status": 401

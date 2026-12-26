@@ -16,6 +16,7 @@ use Filament\Resources\Filters\Filter;
 use Filament\Resources\Filters\QueryBuilder;
 use Filament\Resources\Filters\SelectFilter;
 use Filament\Resources\ListSelection;
+use Filament\Tables\Enums\PaginationMode;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -59,7 +60,7 @@ class OpenApiController
                 $paths[$path]['get'] = [
                     'operationId' => "{$panel->getId()}.{$slug}.{$operation}",
                     'parameters' => $this->parameters($path, $slug, array_map(strval(...), array_keys($properties)), $selection),
-                    'responses' => $this->responses($slug, $properties, $selection !== null),
+                    'responses' => $this->responses($slug, $properties, $selection?->paginationMode),
                 ];
             }
 
@@ -340,7 +341,9 @@ class OpenApiController
 
         $sizes = array_filter(array_unique($selection->pageOptions), static fn (int $size): bool => $size <= JsonApi::MAX_PAGE_VALUE);
         $maximumPage = min(JsonApi::MAX_PAGE_VALUE, intdiv(PHP_INT_MAX, min($sizes ?: [$selection->perPage])));
-        $parameters[] = ['name' => 'page[number]', 'in' => 'query', 'schema' => ['type' => 'integer', 'minimum' => 1, 'maximum' => $maximumPage, 'default' => 1]];
+        $parameters[] = $selection->paginationMode === PaginationMode::Cursor
+            ? ['name' => 'page[cursor]', 'in' => 'query', 'schema' => ['type' => 'string', 'minLength' => 1]]
+            : ['name' => 'page[number]', 'in' => 'query', 'schema' => ['type' => 'integer', 'minimum' => 1, 'maximum' => $maximumPage, 'default' => 1]];
 
         if ($sizes !== []) {
             $schema = ['type' => 'integer', 'enum' => array_values($sizes)];
@@ -359,7 +362,7 @@ class OpenApiController
      * @param  array<array-key, mixed>  $properties
      * @return array<int | string, mixed>
      */
-    private function responses(string $slug, array $properties, bool $list): array
+    private function responses(string $slug, array $properties, ?PaginationMode $mode): array
     {
         $record = [
             'type' => 'object', 'required' => ['type', 'id', 'attributes'],
@@ -371,16 +374,18 @@ class OpenApiController
         ];
         $body = ['data' => $record];
 
-        if ($list) {
+        if ($mode !== null) {
             $body['data'] = ['type' => 'array', 'items' => $record];
-            $body['meta'] = [
-                'type' => 'object', 'required' => ['page', 'perPage', 'total'],
-                'properties' => [
-                    'page' => ['type' => 'integer', 'minimum' => 1],
-                    'perPage' => ['type' => 'integer', 'minimum' => 1],
-                    'total' => ['type' => 'integer', 'minimum' => 0],
-                ],
+            $meta = [
+                ...($mode === PaginationMode::Cursor ? [] : ['page' => ['type' => 'integer', 'minimum' => 1]]),
+                'perPage' => ['type' => 'integer', 'minimum' => 1],
+                ...match ($mode) {
+                    PaginationMode::Default => ['total' => ['type' => 'integer', 'minimum' => 0]],
+                    PaginationMode::Simple => ['hasMore' => ['type' => 'boolean']],
+                    PaginationMode::Cursor => ['previousCursor' => ['type' => ['string', 'null']], 'nextCursor' => ['type' => ['string', 'null']]],
+                },
             ];
+            $body['meta'] = ['type' => 'object', 'required' => array_keys($meta), 'properties' => $meta];
         }
 
         $schema = ['type' => 'object', 'required' => array_keys($body), 'properties' => $body];

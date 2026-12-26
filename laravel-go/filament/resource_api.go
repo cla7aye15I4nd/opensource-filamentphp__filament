@@ -185,7 +185,7 @@ func (a resourceAPI) list(name string) web.Handler {
 
 		return web.JSON(map[string]any{
 			"data": data,
-			"meta": map[string]int{"page": page.CurrentPage(), "perPage": page.PerPage(), "total": page.Total()},
+			"meta": page.metadata(),
 		})
 	}
 }
@@ -269,6 +269,11 @@ func (a resourceAPI) selection(query string, list bool) (apiSelection, string) {
 			if selection.Sort != value {
 				selection.Direction = "desc"
 			}
+		case "page[cursor]":
+			if value == "" {
+				return selection, field
+			}
+			selection.Cursor = value
 		case "page[number]", "page[size]":
 			number, err := strconv.ParseUint(value, 10, 32)
 			if err != nil || number == 0 {
@@ -401,6 +406,8 @@ func apiParameter(field string) string {
 		return "page[number]"
 	case "perPage":
 		return "page[size]"
+	case "cursor":
+		return "page[cursor]"
 	}
 	if name, ok := strings.CutPrefix(field, "filters."); ok {
 		return "filter[" + name + "]"

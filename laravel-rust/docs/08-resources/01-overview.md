@@ -217,6 +217,24 @@ Use `without_pagination_page_options()` or `without_default_pagination_page_opti
 
 Without an explicit default, Filament uses 10 if available or the first size otherwise.
 
+## Choosing a pagination mode
+
+To skip the count on a list, use `PaginationMode::Simple` for numbered requests or `PaginationMode::Cursor` to read from a position in the sort order:
+
+```rust
+use filament::resources::RecordList;
+use filament::tables::PaginationMode;
+
+fn cursor_project_list<A>() -> RecordList<A> {
+    RecordList::new()
+        .pagination_mode(PaginationMode::Cursor)
+}
+```
+
+<DynamicSetting language="rust" methods="pagination_mode()" expressions="none" />
+
+Pass `PaginationMode::Default` to `pagination_mode()` to count matching records or use `without_pagination_mode()` to restore the inherited mode. Named lists inherit the default list's mode. The [HTTP API](api#reading-a-list) ignores modes set only on the table.
+
 ## Defining named lists
 
 Use `lists()` to name variations of the default list. For example, if `Project` has a boolean `active` field, add `.lists([("active", active_list())])` to the resource:
@@ -271,16 +289,15 @@ In a component callback, read the [signed-in user](../security/authorizing-users
 
 ```rust
 use filament::{Context, Panel};
-use filament::resources::Record;
+use filament::resources::{Record, RecordPage};
 use laravel::OrAbort;
-use laravel::pagination::Paginator;
 
 use crate::models::{Project, User};
 
 async fn read_projects(
     context: &Context,
     panel: &Panel,
-) -> laravel::Result<(Option<Record<u64>>, Paginator<Record<u64>>)> {
+) -> laravel::Result<(Option<Record<u64>>, RecordPage<u64>)> {
     let user = context.request().user::<User>().await?.or_abort(401)?;
     let projects = panel.resource::<Project, User>("projects")?;
     let project = projects.find(&user, 42).await?;
@@ -292,7 +309,9 @@ async fn read_projects(
 
 `find()` returns `None` for a missing or unavailable record. Use `find(&user, 42).only([Project::name])` to narrow the readable attributes or `only([])` to return just the key.
 
-`paginate()` returns a Laravel `Paginator` starting on page 1, even without a configured list. Use `page.items()` for the records and `page.total()` for the number of matching records across all pages.
+`paginate()` returns a `RecordPage` starting at the beginning of the list. Use `page.items()` for the records and `page.has_more_pages()` to check for a next page. Only counted pages return `Some(total)` from `page.total()`.
+
+With cursor pagination, `page.current_page()` returns `None`. Pass a value from `page.next_cursor()` or `page.previous_cursor()` to `projects.paginate(&user).cursor(cursor).await?` with the same list, filters, sort and page size. Omit `cursor()` to start again.
 
 On a read/write split, `paginate()` uses the model connection's read routing. To read from the writer for both operations, use Laravel's `use_write_connection_when_reading(true)` on the connection for that scope. A builder's `use_write_connection()` doesn't carry over to pagination.
 
@@ -304,10 +323,9 @@ For a `Project` with `organization_id: u64`, `budget: i64` and `spent: i64`, reg
 
 ```rust
 use filament::Panel;
-use filament::resources::{Attribute, AttributeGroup, Record, RecordList, Resource};
+use filament::resources::{Attribute, AttributeGroup, RecordList, RecordPage, Resource};
 use laravel::auth::{Authenticate, policy};
 use laravel::db::Direction;
-use laravel::pagination::Paginator;
 
 use crate::models::Project;
 
@@ -362,7 +380,7 @@ fn organization_panel(default: RecordList<Membership>, active: RecordList<Member
 async fn active_projects(
     panel: &Panel,
     membership: &Membership,
-) -> laravel::Result<Paginator<Record<u64>>> {
+) -> laravel::Result<RecordPage<u64>> {
     let projects = panel.resource::<Project, Membership>("projects")?;
 
     projects.paginate(membership)

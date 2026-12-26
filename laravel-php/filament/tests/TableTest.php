@@ -16,7 +16,10 @@ use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\Text;
 use Filament\Schemas\Method;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Enums\PaginationMode;
 use Filament\Tables\Table;
+use Illuminate\Pagination\Cursor;
+use Illuminate\Pagination\CursorPaginator;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 
@@ -32,7 +35,12 @@ it('refreshes a table or a parent containing it with `poll()`', function (bool $
 it('requires one standalone data source and can clear `query()` before using `records()`', function (): void {
     $table = Table::make()->columns([TextColumn::make('name')])
         ->query(static fn (): never => throw new LogicException('Query ran during validation.'))
-        ->records(static fn (): array => []);
+        ->paginationMode(PaginationMode::Cursor)
+        ->records(static function (PaginationMode $paginationMode): array {
+            expect($paginationMode)->toBe(PaginationMode::Default);
+
+            return [];
+        });
 
     expect(fn () => $table->validate())->toThrow(LogicException::class, 'A table needs columns and either a query or custom records.');
     Panel::make('admin')->pages([Page::make('overview')->content([$table->query(null)])])->register();
@@ -168,6 +176,32 @@ it('displays native dates in `TextColumn` and passes them unchanged to `formatSt
         ->assertJsonPath('props.page.schema.0.props.records.0.cells.1.props.state', '2026-04-05 06:07:08')
         ->assertJsonPath('props.page.schema.0.props.records.0.cells.2.props.state', '4 Mar')
         ->assertJsonPath('props.page.schema.0.props.records.0.cells.3.props.state', '2026-03-04T05:06:07+02:00');
+});
+
+it('passes only validated provider cursors to custom `records()`', function (): void {
+    $table = Table::make()->columns([TextColumn::make('name')])->paginated([1])->paginationMode(PaginationMode::Cursor)
+        ->records(static function (PaginationMode $paginationMode, int | string $page, int $recordsPerPage): CursorPaginator {
+            expect($paginationMode)->toBe(PaginationMode::Cursor);
+            $cursor = is_string($page) ? Cursor::fromEncoded($page) : null;
+            $records = [['id' => 3, 'name' => 'Elm'], ['id' => 5, 'name' => 'Oak']];
+            $paginator = new CursorPaginator(array_filter($records, static fn (array $row) => $row['id'] > ($cursor?->parameter('id') ?? 0)), $recordsPerPage, $cursor, ['parameters' => ['id']]);
+
+            return $paginator->setCollection($paginator->getCollection()->keyBy('id'));
+        });
+    $open = Section::make('Open')->key('open')->schema([$table]);
+    $closed = Section::make('Closed')->key('closed')->schema([clone $table]);
+    Panel::make('admin')->pages([Page::make('overview')->content([$open, $closed]), Page::make('archive')->content([clone $open])])->register();
+    $read = ['component' => 'open.table', 'method' => 'getRecords'];
+    $cursor = $this->get('/admin/overview', ['X-Inertia' => 'true'])->assertOk()->json('props.page.schema.0.schema.0.props.nextCursor');
+    expect($cursor)->toBeString();
+    $this->postJson('/admin/overview', ['component' => 'closed.table', 'method' => 'getRecords', 'arguments' => ['cursor' => $cursor]])
+        ->assertUnprocessable()->assertJsonValidationErrors('arguments.cursor');
+    $this->postJson('/admin/archive', $read + ['arguments' => ['cursor' => $cursor]])
+        ->assertUnprocessable()->assertJsonValidationErrors('arguments.cursor');
+    $this->postJson('/admin/overview', $read + ['arguments' => ['cursor' => $cursor]])->assertOk()
+        ->assertJsonPath('result.records.0.key', '5')->assertJsonPath('result.nextCursor', null);
+    $this->postJson('/admin/overview', $read + ['arguments' => ['cursor' => (new Cursor(['id' => 3]))->encode()]])
+        ->assertUnprocessable()->assertJsonValidationErrors('arguments.cursor');
 });
 
 it('keeps table reads separate from the surrounding form and preserves large integer keys and cells', function (): void {

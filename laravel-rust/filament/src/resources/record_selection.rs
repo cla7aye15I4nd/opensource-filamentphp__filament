@@ -14,6 +14,7 @@ use super::record_list::ListQuery;
 use super::{AttributeName, RecordCheck, Resource, invalid_selection};
 use crate::forms::BoxFuture;
 use crate::panel::{CurrentPanel, tenancy::Verified};
+use crate::tables::PaginationMode;
 
 type Filters = Vec<(AttributeName<String>, Value)>;
 type Values = BTreeMap<String, (Option<&'static str>, Value)>;
@@ -153,7 +154,10 @@ impl<M: Model + Serialize, A: Authenticatable> Resource<M, A> {
         for (name, value) in filters {
             read = read.filter(name.clone(), value.clone());
         }
-        let query = read.prepare(None).await?;
+        let query = read
+            .with_mode(PaginationMode::Default)
+            .prepare(None)
+            .await?;
         let mut values = Values::new();
         for filter in &query.list.filters {
             let name = filter.name();

@@ -37,7 +37,7 @@ func NewRelationship[R any](name string) Relationship {
 				return nil, fmt.Errorf("filament: invalid relationship scope %q", scope)
 			}
 			modify := method.Interface().(func(*model.Builder[R]) *model.Builder[R])
-			query = restrictQuery(query, modify(query), key.Column, nil)
+			query = query.WhereIn(key.Column, modify(query).Reorder().Select(key.Column))
 		}
 
 		return query.Select(columns...), nil

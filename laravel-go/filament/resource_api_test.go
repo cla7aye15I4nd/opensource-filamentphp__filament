@@ -118,6 +118,15 @@ func projectAPIClient(t *testing.T) func(caller string) *laraveltest.Client {
 			tables.NewTextColumn("budget").Sortable(true),
 		).DefaultSort("budget").Paginated(2)).
 		API(filament.NewAPI().Only("name"))
+	memberMode := func(mode filament.PaginationMode) func(context.Context) (filament.PaginationMode, error) {
+		return func(ctx context.Context) (filament.PaginationMode, error) {
+			if auth.User[apiCaller](ctx).Manager {
+				return filament.PaginationModeDefault, nil
+			}
+
+			return mode, nil
+		}
+	}
 	catalog := filament.NewResource[project]().Slug("catalog").
 		ModifyQueryUsing(func(ctx context.Context, query *model.Builder[project]) *model.Builder[project] {
 			return query.WhereEq("organization_id", auth.User[apiCaller](ctx).Tenant)
@@ -132,12 +141,12 @@ func projectAPIClient(t *testing.T) func(caller string) *laraveltest.Client {
 			"summary": filament.NewRecordList(),
 		}).
 		API(filament.NewAPI().RecordOnly("name", "budget").
-			DefaultList(filament.NewRecordList().Only("name", "status").Paginated(1, 3).Filters([]filament.ListFilter{
+			DefaultList(filament.NewRecordList().Only("name", "status").Paginated(1, 3).PaginationMode(memberMode(filament.PaginationModeSimple)).Filters([]filament.ListFilter{
 				filters.NewSelectFilter("status").Options([][2]string{{"open", "Open"}}),
 			})).
 			Lists("active").
 			ModifyListUsing("active", func(list *filament.RecordList) *filament.RecordList {
-				return list.Only("name").Paginated(2, 3)
+				return list.Only("name").Paginated(2, 3).PaginationMode(memberMode(filament.PaginationModeCursor))
 			}).
 			ModifyListUsing("summary", func(*filament.RecordList) { panic("unexpected unpublished list read") }))
 	admit := func(caller *apiCaller) bool { return !caller.Outsider }
@@ -796,16 +805,23 @@ func (id *apiProjectID) UnmarshalText(text []byte) error {
 
 func TestResourceAPIRoundTripsKeysWithACustomTextEncoding(t *testing.T) {
 	row := project{ID: 42, Name: "Elm"}
+	next := project{ID: 43, Name: "Oak"}
 	type project struct {
 		ID   apiProjectID
 		Name string
 	}
-	projects := filament.NewResource[project]().Attributes([]filament.ResourceAttribute{filament.NewAttribute("name")}).API(true)
+	projects := filament.NewResource[project]().Attributes([]filament.ResourceAttribute{filament.NewAttribute("name")}).
+		List(filament.NewRecordList().Paginated(1).PaginationMode(filament.PaginationModeCursor)).API(true)
 	client := newClient(t, filament.NewPanel("staff").Resources(projects)).ActingAs(&panelUser{ID: 1})
 	if err := model.Create(client.Context(), &row); err != nil {
 		t.Fatal(err)
 	}
-	client.Get("/api/staff/projects").AssertOK().AssertJSONPath("data.0.id", "project-42")
+	if err := model.Create(client.Context(), &next); err != nil {
+		t.Fatal(err)
+	}
+	first := client.Get("/api/staff/projects").AssertOK().AssertJSONPath("data.0.id", "project-42")
+	cursor := first.JSON[map[string]any]()["meta"].(map[string]any)["nextCursor"].(string)
+	client.Get("/api/staff/projects?page[cursor]="+url.QueryEscape(cursor)).AssertOK().AssertJSONPath("data.0.id", "project-43")
 	client.Get("/api/staff/projects/project-42").AssertOK().AssertJSONPath("data.id", "project-42").AssertJSONPath("data.attributes.name", "Elm")
 }
 

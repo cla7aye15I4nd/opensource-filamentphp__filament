@@ -1,7 +1,6 @@
 package filament
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,7 +23,7 @@ type DataSource struct {
 	attributes     []ResourceAttribute
 	titleAttribute string
 	list           *RecordList
-	records        func(*Context, DataSourceOptions) (rows []Record, total int, err error)
+	records        func(*Context, DataSourceOptions) ([]Record, RecordPaginator, error)
 }
 
 // DataSourceOptions requests records from a standalone data source. Filament
@@ -78,26 +77,12 @@ func (s *DataSource) List(list *RecordList) *DataSource {
 // Records loads a standalone source's records. Return every match as a slice,
 // or the requested page as a paginator, applying the filters, order, search
 // and keys in options.
-func (s *DataSource) Records[T []Record | *pagination.Paginator[Record]](load func(ctx *Context, options DataSourceOptions) (T, error)) *DataSource {
+func (s *DataSource) Records[F recordProvider[DataSourceOptions]](load F) *DataSource {
 	if load == nil {
 		panic("filament: Records takes a callback, not nil")
 	}
-	switch callback := any(load).(type) {
-	case func(*Context, DataSourceOptions) (*pagination.Paginator[Record], error):
-		s.records = func(ctx *Context, options DataSourceOptions) ([]Record, int, error) {
-			page, err := callback(ctx, options)
-			if err != nil || page == nil {
-				return nil, 0, cmp.Or(err, errors.New("filament: expected a data source page, not nil"))
-			}
-
-			return page.Items(), page.Total(), nil
-		}
-	case func(*Context, DataSourceOptions) ([]Record, error):
-		s.records = func(ctx *Context, options DataSourceOptions) ([]Record, int, error) {
-			rows, err := callback(ctx, options)
-
-			return rows, -1, err
-		}
+	s.records = func(ctx *Context, options DataSourceOptions) ([]Record, RecordPaginator, error) {
+		return loadRecords(ctx, options, load)
 	}
 
 	return s
@@ -223,15 +208,15 @@ func (s *DataSource) read(ctx context.Context, request dataRequest) (any, error)
 		if err != nil {
 			return nil, err
 		}
-		rows, _, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: ListOptions{Direction: "asc", Page: 1, PerPage: 1}, Keys: []string{request.key}})
+		page, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: ListOptions{Direction: "asc", Page: 1, PerPage: 1}, Keys: []string{request.key}}, nil)
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) == 0 {
+		if len(page.items) == 0 {
 			return nil, errNotFound
 		}
 
-		return dataRecordResponse{dataRow(rows[0].Key, rows[0].Attributes, names)}, nil
+		return dataRecordResponse{dataRow(page.items[0].Key, page.items[0].Attributes, names)}, nil
 	}
 
 	if !s.defaultList {
@@ -242,6 +227,7 @@ func (s *DataSource) read(ctx context.Context, request dataRequest) (any, error)
 		list = NewRecordList()
 	}
 	read := s.listRead("")
+	read.optionRead = request.options || request.optionLabels != nil
 	list, read, err = list.withOverride(ctx, read, list)
 	if err != nil {
 		return nil, err
@@ -253,7 +239,7 @@ func (s *DataSource) read(ctx context.Context, request dataRequest) (any, error)
 	if s.list != nil && s.list.only != nil {
 		maps.DeleteFunc(offered, func(name string, _ resourceField) bool { return !slices.Contains(s.list.only, name) })
 	}
-	options := ListOptions{Filters: request.filters, Sort: request.sort, Direction: request.direction, Page: request.page, PerPage: request.perPage}
+	options := ListOptions{Filters: request.filters, Sort: request.sort, Direction: request.direction, Page: request.page, PerPage: request.perPage, Cursor: request.cursor}
 	if request.options || request.optionLabels != nil {
 		options = ListOptions{Page: request.page}
 	}
@@ -269,11 +255,12 @@ func (s *DataSource) read(ctx context.Context, request dataRequest) (any, error)
 		if len(request.optionLabels) > perPage {
 			return nil, InvalidSelection("optionLabels")
 		}
-		rows, _, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: ListOptions{Direction: "asc", Page: 1, PerPage: perPage}, Keys: request.optionLabels})
+		page, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: ListOptions{Direction: "asc", Page: 1, PerPage: perPage}, Keys: request.optionLabels}, nil)
 		if err != nil {
 			return nil, err
 		}
-		return dataLabels(rows, title), nil
+
+		return dataLabels(page.items, title), nil
 	}
 
 	if request.options && request.search != nil && title == "" {
@@ -283,24 +270,34 @@ func (s *DataSource) read(ctx context.Context, request dataRequest) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	rows, total, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: selection.options, Search: request.search})
+	if err := selection.resolveCursor(ctx, []any{"source", s.name}); err != nil {
+		return nil, err
+	}
+	options = selection.options
+	if request.options {
+		selection = nil
+	}
+	page, err := s.fetch(ctx, offered, DataSourceOptions{ListOptions: options, Search: request.search}, selection)
 	if err != nil {
 		return nil, err
 	}
 
 	if request.options {
-		return dataOptions(rows, title, selection.options, total), nil
+		return dataOptions(page.items, title, page.HasMorePages()), nil
 	}
 
-	return dataPageResponse(rows, names, selection.options, total), nil
+	return dataPageResponse(page.items, names, selection, page.total), nil
 }
 
-// fetch returns the requested page of the callback's records and their total.
 // Each row keeps only the offered values the caller may view for it.
-func (s *DataSource) fetch(ctx context.Context, offered map[string]resourceField, options DataSourceOptions) ([]Record, int, error) {
-	results, total, err := s.records(newContext(ctx, nil), options)
+func (s *DataSource) fetch(ctx context.Context, offered map[string]resourceField, options DataSourceOptions, selection *resolvedList) (*RecordPage, error) {
+	options.PaginationMode = PaginationModeSimple
+	if selection != nil {
+		options.Cursor, options.PaginationMode = selection.position.Native, selection.mode
+	}
+	results, paginator, err := s.records(newContext(ctx, nil), options)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	rows := make([]Record, 0, len(results))
@@ -308,7 +305,7 @@ func (s *DataSource) fetch(ctx context.Context, offered map[string]resourceField
 	for _, row := range results {
 		key, ok := dataKey(row.Key)
 		if !ok || seen[key] {
-			return nil, 0, errors.New("filament: data source records need unique, non-empty string or integer keys")
+			return nil, errors.New("filament: data source records need unique, non-empty string or integer keys")
 		}
 		seen[key] = true
 		if options.Keys != nil && !slices.Contains(options.Keys, key) {
@@ -323,7 +320,7 @@ func (s *DataSource) fetch(ctx context.Context, offered map[string]resourceField
 			// The check gets the whole row as its record.
 			allowed, err := resourceAllowed(field.attribute.ViewAuthorization(ctx, row.Attributes))
 			if err != nil {
-				return nil, 0, err
+				return nil, err
 			}
 			if allowed {
 				viewable[name] = value
@@ -331,14 +328,27 @@ func (s *DataSource) fetch(ctx context.Context, offered map[string]resourceField
 		}
 		rows = append(rows, Record{Key: row.Key, Attributes: viewable})
 	}
-	if total >= 0 {
-		return rows, total, nil
+	if paginator == nil {
+		// Without a paginator, the callback returned every matching record.
+		total := len(rows)
+		start := min(total, (options.Page-1)*options.PerPage)
+		rows = rows[start:min(total, start+options.PerPage)]
+		paginator = pagination.New(rows, total, pagination.Page{Number: options.Page, Size: options.PerPage})
 	}
+	if selection == nil {
+		// Options and key lookups also accept a provider that always counts.
+		selection = &resolvedList{options: options.ListOptions, mode: PaginationModeSimple}
+		if _, counted := paginator.(*pagination.Paginator[Record]); counted {
+			selection.mode = PaginationModeDefault
+		}
+	}
+	page, err := customPage(ctx, selection, paginator)
+	if err != nil {
+		return nil, err
+	}
+	page.items = rows
 
-	// Without a paginator, the callback returned every matching record.
-	start := min(len(rows), (options.Page-1)*options.PerPage)
-
-	return rows[start:min(len(rows), start+options.PerPage)], len(rows), nil
+	return page, nil
 }
 
 func dataKey(key any) (string, bool) {

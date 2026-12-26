@@ -14,6 +14,7 @@ pub mod filters;
 mod inspection;
 #[cfg(feature = "database")]
 pub mod pages;
+mod pagination;
 #[cfg(feature = "database")]
 mod reads;
 mod record_list;
@@ -63,9 +64,9 @@ use crate::panel::{Public, Settings};
 use crate::realtime::{ListSubscription, Realtime};
 #[cfg(feature = "database")]
 use crate::subject::Instance;
-use crate::tables::Direction;
 #[cfg(feature = "database")]
 use crate::tables::{Caller, ResolveAccess, Table};
+use crate::tables::{Direction, PaginationMode};
 #[cfg(feature = "database")]
 use crate::{Context, Page, Schema};
 #[cfg(feature = "database")]
@@ -85,6 +86,9 @@ pub use data_source::{DataSource, DataSourceOptions};
 pub use display::IntoRelationships;
 #[cfg(feature = "database")]
 pub(crate) use display::{Aggregate, DisplayPlan, DisplaySource};
+#[cfg(feature = "database")]
+pub use pagination::RecordPage;
+pub(crate) use pagination::{CursorScope, Pagination};
 #[cfg(feature = "database")]
 pub(crate) use reads::DefaultList;
 #[cfg(feature = "database")]
@@ -177,6 +181,12 @@ impl<A> From<u64> for Rule<A, u64> {
 impl<A> From<Direction> for Rule<A, Direction> {
     fn from(direction: Direction) -> Self {
         Self(Box::new(move |_| direction), Some(direction))
+    }
+}
+
+impl<A> From<PaginationMode> for Rule<A, PaginationMode> {
+    fn from(mode: PaginationMode) -> Self {
+        Self(Box::new(move |_| mode), Some(mode))
     }
 }
 
@@ -982,26 +992,69 @@ impl<M: Model, A> Resource<M, A> {
     }
 
     pub(crate) fn scoped(&self, access: &A, key: Option<&M::Key>) -> laravel::Result<Builder<M>> {
+        self.scoped_query(access, key, PaginationMode::Default)
+    }
+
+    fn scoped_query(
+        &self,
+        access: &A,
+        key: Option<&M::Key>,
+        mode: PaginationMode,
+    ) -> laravel::Result<Builder<M>> {
         let ownership = self.tenant_ownership()?;
         let base = TenantOwnership::scope((self.query)(), ownership);
         let mut query = base.clone();
         // Intersect keys so even a replacement builder or a join with duplicate matches
         // cannot broaden the scope or duplicate a model in the page count.
         for scope in &self.scopes {
-            let mut keys = scope(access, base.clone()).unordered();
-            // Keep a single lookup from materializing every key in the scope on SQLite.
-            if let Some(key) = key {
-                keys = keys.filter(M::META.key.expr().eq(key.clone()));
-            }
-            query = query.filter(
-                M::META
-                    .key
-                    .expr()
-                    .is_in(keys.select_column(M::META.key.expr())),
-            );
+            query = query.filter(matches_keys(scope(access, base.clone()), mode, key)?);
         }
         Ok(query)
     }
+}
+
+/// A count benefits from starting at the scoped keys. Only correlate uncounted
+/// pages, which can stop before materializing every permitted key.
+#[cfg(feature = "database")]
+pub(crate) fn matches_keys<M: Model>(
+    query: Builder<M>,
+    mode: PaginationMode,
+    lookup: Option<&M::Key>,
+) -> laravel::Result<Condition> {
+    let key = M::META.key;
+    let mut keys = query.select_column(key.expr());
+    // The builder doesn't expose its bounds. Compare compiled queries so a nested
+    // limit doesn't keep an unrelated order on a DISTINCT key projection.
+    let unbounded = keys.clone().without_limit().without_offset();
+    if keys.to_sql()?.text() == unbounded.to_sql()?.text() {
+        keys = keys.unordered();
+        if mode == PaginationMode::Default {
+            if let Some(lookup) = lookup {
+                keys = keys.filter(key.expr().eq(lookup.clone()));
+            }
+            return Ok(key.expr().is_in(keys));
+        }
+    }
+
+    let alias = if M::META.table.eq_ignore_ascii_case("filament_keys") {
+        "filament_scoped_keys"
+    } else {
+        "filament_keys"
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only reads the supplied scoped keys"
+    )]
+    let mut matches = Builder::<()>::new(keys.on.clone(), db::sub(keys, alias));
+    let column = db::col(format!("{alias}.{}", key.name()));
+    if mode == PaginationMode::Default {
+        // Narrow a single lookup after any ordering and limit in the scope.
+        if let Some(lookup) = lookup {
+            matches = matches.filter(column.clone().eq(lookup.clone()));
+        }
+        return Ok(key.expr().is_in(matches.select([column])));
+    }
+    Ok(db::exists(matches.filter(column.eq(key.expr()))))
 }
 
 #[cfg(feature = "database")]

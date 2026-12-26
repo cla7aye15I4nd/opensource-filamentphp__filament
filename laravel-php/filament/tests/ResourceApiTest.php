@@ -22,6 +22,7 @@ use Filament\Resources\Record;
 use Filament\Resources\RecordList;
 use Filament\Resources\Resource;
 use Filament\Tables\Columns\TextColumn;
+use Filament\Tables\Enums\PaginationMode;
 use Filament\Tables\Table;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Auth\GenericUser;
@@ -247,9 +248,11 @@ function registerProjectApis(): void
             ->api(Api::make()
                 ->recordOnly(['name', 'budget'])
                 ->defaultList(static fn (RecordList $list) => $list->only(['name', 'status'])->paginated([1, 3])
+                    ->paginationMode(static fn (GenericUser $user) => $user->role === 'manager' ? PaginationMode::Default : PaginationMode::Simple)
                     ->filters([SelectFilter::make('status')->options(['open' => 'Open'])]))
                 ->lists(['active'])
-                ->modifyListUsing('active', static fn (RecordList $list) => $list->only(['name'])->paginated([2, 3]))
+                ->modifyListUsing('active', static fn (RecordList $list) => $list->only(['name'])->paginated([2, 3])
+                    ->paginationMode(static fn (GenericUser $user) => $user->role === 'manager' ? PaginationMode::Default : PaginationMode::Cursor))
                 ->modifyListUsing('summary', static fn () => throw new LogicException)),
     ]);
     $resource->api(false);
@@ -737,6 +740,35 @@ it('isolates nested schema changes across operations and requests', function ():
             ->and($show['properties']['attributes']['properties']['name']['description'] ?? null)->toBe($id === 1 ? 'Private name' : null)
             ->and($index['properties']['attributes']['properties']['status']['enum'][0]['code'])->toBe('open');
     }
+});
+
+it('describes and validates cursors for the requested API list independently of the table', function (): void {
+    $projects = Resource::make(ApiProject::class)->slug('projects')
+        ->modifyQueryUsing(static fn (Builder $query) => $query->where('organization_id', 7))
+        ->attributes([Attribute::make('name')->sortable()->searchable(), Attribute::make('status')])
+        ->table(Table::make()->columns([TextColumn::make('name')->sortable(), TextColumn::make('status')])
+            ->paginationMode(PaginationMode::Simple))
+        ->lists(['recent' => RecordList::make()->paginated([2, 5])->paginationMode(PaginationMode::Cursor)
+            ->filters([SelectFilter::make('status')->options(['open' => 'Open', 'closed' => 'Closed'])])])
+        ->api(Api::make()->lists(['recent']));
+    Panel::make('staff')->openApi()->resources([$projects])->register();
+    $this->actingAs(new GenericUser(['id' => 1]));
+    $this->get('/api/staff/projects')->assertOk()->assertJsonPath('meta.total', 6);
+
+    $path = '/api/staff/projects/lists/recent';
+    $operation = $this->get('/api/staff/openapi.json')->assertOk()->json("paths.{$path}.get");
+    $schema = $operation['responses'][200]['content']['application/vnd.api+json']['schema'];
+    expect(array_column($operation['parameters'], 'name'))->toContain('page[cursor]')->not->toContain('page[number]')
+        ->and($schema['properties']['meta']['required'])->toBe(['perPage', 'previousCursor', 'nextCursor']);
+
+    $url = $path . '?filter[status]=open&sort=name&fields[projects]=status';
+    $cursor = $this->get($url)->assertOk()->assertJsonMissingPath('meta.total')->assertJsonMissingPath('meta.page')
+        ->assertJsonPath('data.0.attributes', ['status' => 'open'])->assertJsonPath('data.1.id', '3')->json('meta.nextCursor');
+    $this->get("{$url}&page[cursor]={$cursor}")->assertOk()->assertJsonPath('data.0.id', '1')->assertJsonPath('data.1.id', '5');
+    $this->get("{$path}?sort=name&page[cursor]={$cursor}")->assertBadRequest();
+    $this->get("{$url}&searchTerm=Oak&page[cursor]={$cursor}")->assertBadRequest()->assertJsonPath('errors.0.source.parameter', 'page[cursor]');
+    $this->get("{$url}&page[size]=5&page[cursor]={$cursor}")->assertBadRequest();
+    $this->actingAs(new GenericUser(['id' => 2]))->get("{$url}&page[cursor]={$cursor}")->assertBadRequest();
 });
 
 it('only advertises page sizes the HTTP API accepts', function (): void {

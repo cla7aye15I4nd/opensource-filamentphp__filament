@@ -11,6 +11,7 @@ use Filament\Resources\Filters\QueryFilter;
 use Filament\Resources\Filters\SelectFilter;
 use Filament\Resources\Filters\TextFilter;
 use Filament\Tables\Columns\Column;
+use Filament\Tables\Enums\PaginationMode;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
@@ -49,6 +50,8 @@ class RecordList
     protected array | Closure | null $paginationPageOptions = null;
 
     protected int | Closure | null $defaultPaginationPageOption = null;
+
+    protected PaginationMode | Closure | null $paginationMode = null;
 
     public static function make(): static
     {
@@ -134,6 +137,24 @@ class RecordList
         $this->defaultSort = [$column, $direction];
 
         return $this;
+    }
+
+    public function paginationMode(PaginationMode | Closure | null $mode): static
+    {
+        $this->paginationMode = $mode;
+
+        return $this;
+    }
+
+    public function getPaginationMode(): PaginationMode
+    {
+        $mode = $this->paginationMode instanceof Closure ? $this->evaluate($this->paginationMode) : $this->paginationMode;
+
+        if (($mode !== null) && ! $mode instanceof PaginationMode) {
+            throw new LogicException('Return a pagination mode or null.');
+        }
+
+        return $mode ?? $this->defaults?->getPaginationMode() ?? PaginationMode::Default;
     }
 
     /** @param array<int, mixed> | Closure $condition */
@@ -610,6 +631,6 @@ class RecordList
             $values[$name] = $value;
         }
 
-        return new ListSelection($attributes, $available, $values, $sorts, $sort, $direction, $options, $perPage, $comparisons, array_intersect_key($filters, $values), $schemas, $drafts);
+        return new ListSelection($attributes, $available, $values, $sorts, $sort, $direction, $options, $perPage, $comparisons, array_intersect_key($filters, $values), $schemas, $drafts, $this->getPaginationMode());
     }
 }

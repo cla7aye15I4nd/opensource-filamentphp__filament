@@ -12,12 +12,15 @@ use Filament\Resources\Filters\Filter;
 use Filament\Resources\Filters\SelectFilter;
 use Filament\Resources\RecordList;
 use Filament\Resources\Resource;
+use Filament\Tables\Enums\PaginationMode;
 use Illuminate\Auth\Access\Response;
 use Illuminate\Auth\GenericUser;
 use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Pagination\CursorPaginator;
+use Illuminate\Pagination\Paginator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -88,12 +91,14 @@ function registerFixture(): void
         ->recordTitleAttribute('name')
         ->list(RecordList::make()->filters([$statuses, $cost])->defaultSort('name')->paginated([2, 5]))
         ->lists([
+            'simple' => RecordList::make()->paginationMode(PaginationMode::Simple),
+            'cursor' => RecordList::make()->paginationMode(PaginationMode::Cursor),
             'active' => RecordList::make()->modifyQueryUsing(static fn (Builder $query) => $query->where('active', true)),
             'assignable' => RecordList::make()->modifyQueryUsing(static fn (Builder $query) => $query->where('active', true)->where('status', 'open')),
             'closed' => RecordList::make()->modifyQueryUsing(static fn (Builder $query) => $query->where('status', 'closed')),
         ])
         ->dataSource(static fn (DataSource $source) => $source
-            ->lists(['active', 'assignable'])
+            ->lists(['active', 'assignable', 'simple', 'cursor'])
             ->only(['name', 'status', 'budget', 'organization.name']));
 
     Panel::make('admin')
@@ -168,6 +173,61 @@ it('answers the shared data requests', function (): void {
             $response->assertExactJson(['message' => 'Invalid data request.', 'parameter' => $case['parameter']]);
         }
     }
+});
+
+it('uses numbered options and lookups with a cursor provider', function (): void {
+    DataSource::make('cities')
+        ->attributes(CountryAttribute::class)
+        ->recordTitleAttribute('name')
+        ->list(RecordList::make()->paginated([1])->paginationMode(PaginationMode::Cursor))
+        ->records(static function (PaginationMode $paginationMode, int $page, ?string $search, ?array $keys): CursorPaginator | Paginator {
+            $cities = [3 => ['id' => 3, 'name' => 'Oslo'], 5 => ['id' => 5, 'name' => 'Oxford']];
+
+            if ($paginationMode === PaginationMode::Cursor) {
+                $paginator = new CursorPaginator($cities, 1, null, ['parameters' => ['id']]);
+
+                return $paginator->setCollection($paginator->getCollection()->keyBy('id'));
+            }
+
+            expect($paginationMode)->toBe(PaginationMode::Simple);
+            $matches = array_filter($cities, static fn (array $city): bool => (($keys === null) || in_array((string) $city['id'], $keys, true)) && (($search === null) || str_starts_with($city['name'], $search)));
+
+            return new Paginator(array_slice($matches, $page - 1, preserve_keys: true), 1, $page);
+        })
+        ->register();
+
+    $this->actingAs(new GenericUser(['id' => 1]));
+    $this->postJson('/_data/cities')->assertOk()->assertJsonPath('records.0.key', '3')->assertJsonStructure(['nextCursor']);
+    $this->postJson('/_data/cities', ['options' => ['page' => 1]])->assertExactJson(['options' => [['value' => '3', 'label' => 'Oslo']], 'hasMore' => true]);
+    $this->postJson('/_data/cities', ['options' => ['page' => 2, 'search' => 'O']])->assertExactJson(['options' => [['value' => '5', 'label' => 'Oxford']], 'hasMore' => false]);
+    $this->postJson('/_data/cities', ['optionLabels' => ['5']])->assertExactJson(['optionLabels' => ['5' => 'Oxford']]);
+    $this->postJson('/_data/cities', ['key' => '5'])->assertJsonPath('record.key', '5');
+});
+
+it('loads resource options and labels independently of the listing mode', function (): void {
+    $projects = Resource::make(Project::class)
+        ->attributes(ProjectAttribute::class)
+        ->recordTitleAttribute('name')
+        ->list(RecordList::make()->paginationMode(static fn (): never => throw new LogicException('Only list reads resolve the mode.')))
+        ->dataSource();
+    Panel::make('admin')->pages([])->resources([$projects])->register();
+    $this->actingAs(new GenericUser(['id' => 1]));
+
+    $this->postJson('/admin/_data/projects', ['options' => ['search' => 'Elm', 'page' => 1]])->assertOk()->assertJsonPath('options.0.label', 'Elm');
+    $this->postJson('/admin/_data/projects', ['optionLabels' => ['3']])->assertOk()->assertJsonPath('optionLabels.3', 'Elm');
+});
+
+it('uses the original sort value for a sparse cursor page without exposing it', function (): void {
+    registerFixture();
+    $this->actingAs(new GenericUser(['id' => 1]));
+    $request = ['list' => 'cursor', 'filters' => ['status' => 'open'], 'attributes' => ['status']];
+    $url = '/admin/_data/projects';
+    $first = $this->postJson($url, $request)->assertOk()->assertJsonPath('records.1.key', '3')->json('nextCursor');
+    $next = $this->postJson($url, $request + ['cursor' => $first])->assertOk()->assertJsonPath('records', [
+        ['key' => '1', 'attributes' => ['status' => 'open']],
+        ['key' => '5', 'attributes' => ['status' => 'open']],
+    ])->json('nextCursor');
+    $this->postJson($url, $request + ['cursor' => $next])->assertOk()->assertJsonPath('records.0.key', '8')->assertJsonPath('nextCursor', null);
 });
 
 it('reads each data request through the registered resource query', function (): void {

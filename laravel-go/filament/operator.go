@@ -235,7 +235,7 @@ func (o *Operator) describe(ctx context.Context, rule Rule, constraint *Constrai
 	return summary, nil
 }
 
-func (o *Operator) apply[T any](ctx context.Context, query *db.Query, source *model.Builder[T], key string, rule Rule) (*db.Query, error) {
+func (o *Operator) apply[T any](ctx context.Context, query *db.Query, source *model.Builder[T], key string, rule Rule, mode PaginationMode) (*db.Query, error) {
 	rule.Column = modelTable[T]() + "." + rule.Attribute
 	if callback := cmp.Or(o.baseQuery, o.query); callback != nil {
 		// WhereGroup supplies an empty builder. Give application code the
@@ -248,7 +248,12 @@ func (o *Operator) apply[T any](ctx context.Context, query *db.Query, source *mo
 			return callback.(func(context.Context, *model.Builder[T], Rule) *model.Builder[T])(ctx, scoped, rule)
 		})
 
-		return query.WhereIn(modelTable[T]()+"."+key, matched.Reorder().Select(key)), nil
+		keys := matched.Reorder().Select(key)
+		if mode == PaginationModeDefault {
+			return query.WhereIn(modelTable[T]()+"."+key, keys), nil
+		}
+
+		return query.WhereExists(correlatedKeys[T](keys, key)), nil
 	}
 
 	// On() can select a different driver from the request's default connection.

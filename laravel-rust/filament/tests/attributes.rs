@@ -1078,7 +1078,7 @@ mod access {
                 json!({"boolean":"and","rules":[{"constraint":"total","operator":"isFilled"}]});
             assert_eq!(
                 orders.paginate(&()).filter("amount", filled).await?.total(),
-                5
+                Some(5)
             );
 
             for (operator, settings, expected) in [
